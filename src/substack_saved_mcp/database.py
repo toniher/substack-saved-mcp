@@ -40,6 +40,7 @@ _READ_STATE_PREDICATES = {
         "AND COALESCE({p}max_read_progress, 0) < ?"
     ),
     "finished": "COALESCE({p}max_read_progress, 0) >= ?",
+    "unfinished": "COALESCE({p}max_read_progress, 0) < ?",
     "started": (
         "COALESCE({p}max_read_progress, 0) > 0 OR COALESCE({p}is_viewed, 0) = 1"
     ),
@@ -49,8 +50,7 @@ _READ_STATE_PREDICATES = {
 def _read_state_clause(
     read_state: str, column_prefix: str = ""
 ) -> tuple[str, list[float]]:
-    """Build a (clause, params) pair classifying posts into one of four read
-    states, resolved against the raw read_progress columns rather than a
+    """Build a (clause, params) pair classifying posts by read state, resolved against the raw read_progress columns rather than a
     stored derivative. COALESCE is load-bearing: a NULL max_read_progress
     (pre-migration rows, or DOM-sourced posts that never carry progress) must
     read as unread, not silently vanish from every filter."""

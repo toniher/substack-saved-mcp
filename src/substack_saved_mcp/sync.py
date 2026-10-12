@@ -2,11 +2,17 @@
 
 import json
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from substack_saved_mcp.content_utils import note_body_to_text
+from substack_saved_mcp.content_utils import (
+    format_note_for_llm,
+    format_post_for_llm,
+    html_to_llm_text,
+    note_body_to_text,
+)
 from substack_saved_mcp.database import (
     finish_sync_run,
     get_note_by_substack_id,
@@ -21,11 +27,100 @@ from substack_saved_mcp.database import (
 from substack_saved_mcp.models import SavedNote, SavedPost, SyncRun
 from substack_saved_mcp.substack_client import (
     AuthRequiredError,
+    SubstackClientError,
     SubstackSavedPostsClient,
 )
 from substack_saved_mcp.url_utils import canonicalize_url
 
 logger = logging.getLogger(__name__)
+
+
+class ContentUnavailableError(SubstackClientError):
+    """Substack returned no content for a post or note we tried to fetch."""
+
+
+def _post_llm_text(post: SavedPost, body_text: str) -> str:
+    return format_post_for_llm(
+        title=post.title,
+        publication_name=post.publication_name,
+        url=post.url,
+        body_text=body_text,
+        author_name=post.author_name,
+        published_at=post.published_at,
+    )
+
+
+def _note_llm_text(note: SavedNote, body_text: str) -> str:
+    return format_note_for_llm(
+        author_name=note.author_name,
+        author_handle=note.author_handle,
+        url=note.url,
+        body_text=body_text,
+        posted_at=note.posted_at,
+        restacked_post_title=note.restacked_post_title,
+        restacked_post_url=note.restacked_post_url,
+    )
+
+
+def load_post_content(
+    post: SavedPost,
+    make_client: Callable[[], SubstackSavedPostsClient],
+    force_refetch: bool = False,
+    store: bool = True,
+) -> tuple[SavedPost, str, bool]:
+    """Return (post, LLM-formatted content, served_from_cache) for a cached post.
+
+    Shared by the CLI's get-content and the MCP get_post_content tool. Calls
+    make_client() and fetches the post's page only when content_text isn't cached; raises AuthRequiredError,
+    or ContentUnavailableError when the page exposes no body_html.
+    """
+    if post.content_text and not force_refetch:
+        return post, _post_llm_text(post, post.content_text), True
+    body_html = make_client().fetch_post_content(post.url).get("body_html")
+    if not body_html:
+        raise ContentUnavailableError(
+            "Could not find this post's full content on its page. Substack may "
+            "have changed how it embeds it, or this post is paywalled beyond "
+            "this account's access. Run 'substack-saved-mcp inspect-network' "
+            f"while opening {post.url} in the browser so the real content "
+            "source can be captured."
+        )
+    body_text = html_to_llm_text(body_html)
+    if store:
+        post.content_text = body_text
+        post = upsert_post(post)
+    return post, _post_llm_text(post, body_text), False
+
+
+def load_note_content(
+    note: SavedNote,
+    make_client: Callable[[], SubstackSavedPostsClient],
+    force_refetch: bool = False,
+    store: bool = True,
+) -> tuple[SavedNote, str, bool]:
+    """Note counterpart of load_post_content(), via Substack's reader API."""
+    if note.body_text and not force_refetch:
+        return note, _note_llm_text(note, note.body_text), True
+    if not note.url:
+        raise ContentUnavailableError(
+            "This note has no known permalink; cannot fetch its content."
+        )
+    result = make_client().fetch_note_content(note.url)
+    body_text = result.get("body_text")
+    if not body_text:
+        raise ContentUnavailableError(
+            "Could not find this note's content via Substack's reader API. Run "
+            "'substack-saved-mcp inspect-network' while opening this note "
+            f"({note.url}) in the browser so the real content source can be "
+            "captured."
+        )
+    if store:
+        note.body_text = body_text
+        note.body_raw = result.get("body_raw")
+        note.body_format = result.get("body_format")
+        note = upsert_note(note)
+    return note, _note_llm_text(note, body_text), False
+
 
 # Rough average adult reading speed used to derive reading time from word count.
 WORDS_PER_MINUTE = 200

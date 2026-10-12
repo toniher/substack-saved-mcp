@@ -2,26 +2,26 @@
 
 [![PyPI version](https://img.shields.io/pypi/v/substack-saved-mcp.svg)](https://pypi.org/project/substack-saved-mcp/)
 
-A local, stdio-based Model Context Protocol (MCP) server and sync engine for your saved/bookmarked Substack **posts and notes**.
+A local stdio Model Context Protocol (MCP) server and sync engine for the Substack **posts and notes** you have saved.
 
 ## Features
 
-- **Read & Search**: Full-text search (SQLite FTS5) across saved post titles, excerpts, authors, and publications. Filter by publication, audience tier (e.g. `everyone`, `only_paid`), reading progress (`--read-state unread`/`in_progress`/`finished`/`started`), and date ranges (`published_at` vs `saved_at`). Search also covers a post's **full body text**, but only for posts whose content has already been fetched once via `get-content` / the `get_post_content` tool — a normal `sync` stores metadata and excerpts, not full bodies, so posts you haven't opened yet are matched on their title/excerpt/metadata only, not their full text.
-- **Reading Progress**: Substack tracks how far you've read each saved post (visible in its mobile apps, not the web UI) — this tool surfaces it. Each post reports `is_fully_read` and `minutes_remaining`, derived from the stored `max_read_progress` high-water mark at a configurable threshold (default 0.95, `SUBSTACK_SAVED_FULLY_READ_THRESHOLD`). Filter with `--read-state`, or sort a list by `read_progress`/`minutes_remaining` to find something short to finish. Progress refreshes on every sync a post is touched by; run `sync --force` to refresh it for your whole backlog.
-- **Saved Notes, too**: Substack's short-form notes are synced, searched, and cached separately from posts (they carry an author and body rather than a title or publication tier). Full-text search covers note bodies, authors, and restacked-post titles. Notes never require a browser at all — every notes operation (sync, save, unsave, full-content fetch) is a plain authenticated API call.
-- **Full Content for LLMs**: Fetch a saved post's or note's full content and get it back cleaned and formatted (headings, lists, links) for feeding directly to an LLM, with the result cached locally for next time.
-- **Save & Unsave**: Bookmark new Substack posts and notes, or unbookmark existing ones. Posts go through an authenticated browser session; notes are API-only.
-- **Offline First**: Fast, offline queries directly from local SQLite cache.
-- **Privacy & Security**: Keeps session credentials local, redacting tokens from logs.
-- **FastMCP Protocol**: Stdio MCP interface with rich tool suite and resources for both posts and notes.
+- **Read & Search**: Full-text search (SQLite FTS5) over saved post titles, excerpts, authors, and publications. Filter by publication, audience tier (`everyone`, `only_paid`), reading progress, and date ranges (`published_at` or `saved_at`). Search covers a post's full body text only after you fetch it once with `get-content` or the `get_post_content` tool. A normal `sync` stores metadata and excerpts, so search matches posts you haven't opened on their title, excerpt, and metadata.
+- **Reading Progress**: Substack records how far you've read each saved post. Its mobile apps show this; the web UI doesn't. This tool stores it, so you can list the posts you haven't read or haven't finished, and sort by the minutes left. See [Which saved posts haven't I read?](#which-saved-posts-havent-i-read).
+- **Saved Notes**: The tool syncs, searches, and caches Substack's short-form notes apart from posts. A note has an author and a body instead of a title or audience tier. Search covers note bodies, authors, and the titles of restacked posts. Notes skip the browser: sync, save, unsave, and content fetch are all plain authenticated API calls.
+- **Full Content for LLMs**: Fetch a saved post or note and get its content back as clean text, with headings, lists, and links kept readable. The tool caches the result for next time.
+- **Save & Unsave**: Bookmark posts and notes, or remove bookmarks. Posts use a headless browser session; notes use the API.
+- **Offline Queries**: Read and search tools query the local SQLite cache, with no network calls.
+- **Local Credentials**: Your Substack session stays on your machine, in a data directory only your user can read.
+- **MCP Tools and Resources** for both posts and notes over stdio.
 
 ---
 
 ## Installation with `uv`
 
-[`uv`](https://github.com/astral-sh/uv) is the recommended fast Python package manager for installing and running `substack-saved-mcp`.
+Install and run `substack-saved-mcp` with [`uv`](https://github.com/astral-sh/uv).
 
-### Option A: Install from PyPI as a System-wide Tool (`uv tool install`)
+### Option A: Install from PyPI as a system-wide tool (`uv tool install`)
 
 Install the published package from [PyPI](https://pypi.org/project/substack-saved-mcp/):
 
@@ -30,7 +30,7 @@ Install the published package from [PyPI](https://pypi.org/project/substack-save
 uv tool install substack-saved-mcp
 ```
 
-To install directly from a local repository folder instead:
+To install from a local checkout instead:
 
 ```bash
 # Navigate to the repository
@@ -39,11 +39,11 @@ cd /path/to/substack-saved-mcp
 # Install system-wide into an isolated uv environment
 uv tool install .
 
-# Or install directly from a remote Git repository:
-# uv tool install git+https://github.com/your-username/substack-saved-mcp.git
+# Or install from the Git repository:
+# uv tool install git+https://github.com/toniher/substack-saved-mcp.git
 ```
 
-After installation, `substack-saved-mcp` is immediately available in your PATH:
+The install puts `substack-saved-mcp` on your PATH:
 
 ```bash
 # Verify installation
@@ -61,9 +61,9 @@ uv tool uninstall substack-saved-mcp
 
 ---
 
-### Option B: Local Development / Development Environment (`uv sync`)
+### Option B: Development environment (`uv sync`)
 
-If you are developing or modifying the codebase:
+To develop or modify the code:
 
 ```bash
 # Clone and enter directory
@@ -105,9 +105,9 @@ substack-saved-mcp audiences
 substack-saved-mcp list --audience only_paid
 substack-saved-mcp search "artificial intelligence" --audience everyone
 
-# 4c. Filter or sort by reading progress
-substack-saved-mcp list --read-state finished
-substack-saved-mcp list --read-state in_progress --sort-by minutes_remaining
+# 4c. Find posts you haven't read or haven't finished
+substack-saved-mcp list --read-state unread
+substack-saved-mcp list --read-state unfinished --sort-by minutes_remaining
 substack-saved-mcp search "artificial intelligence" --read-state unread
 
 # 5. Save or unsave a post
@@ -125,7 +125,7 @@ substack-saved-mcp save-note "https://substack.com/@handle/note/c-123456"
 substack-saved-mcp unsave-note "https://substack.com/@handle/note/c-123456"
 substack-saved-mcp get-note "https://substack.com/@handle/note/c-123456"
 
-# 8. Check combined status (posts and notes counts, last sync per entity)
+# 8. Check combined status (counts, unread totals, last sync per entity)
 substack-saved-mcp status
 
 # 9. Launch stdio MCP server
@@ -138,7 +138,7 @@ substack-saved-mcp serve
 
 Add `substack-saved-mcp` to your MCP client's configuration file (e.g. `claude_desktop_config.json`).
 
-### Using System-Wide Installed Tool (`uv tool` or global binary)
+### Using the installed tool (`uv tool` or global binary)
 
 ```json
 {
@@ -151,9 +151,9 @@ Add `substack-saved-mcp` to your MCP client's configuration file (e.g. `claude_d
 }
 ```
 
-### Using `uv` directly from the Repository Path
+### Using `uv` from the repository path
 
-If you prefer running directly from your repository path without installing system-wide:
+To run from your checkout without installing:
 
 ```json
 {
@@ -178,92 +178,92 @@ If you prefer running directly from your repository path without installing syst
 
 ### Where is the database saved?
 
-By default, the SQLite database is saved in your OS application data directory:
+The SQLite database lives in your OS application data directory:
 
 - **Linux / macOS**: `~/.local/share/substack-saved-mcp/saved_posts.sqlite`  
-  *(or `$XDG_DATA_HOME/substack-saved-mcp/saved_posts.sqlite` if `XDG_DATA_HOME` is set)*
+  *(or `$XDG_DATA_HOME/substack-saved-mcp/saved_posts.sqlite` if you set `XDG_DATA_HOME`)*
 
-You can specify a custom database path or directory using environment variables:
+Set a custom database path or directory with environment variables:
 ```bash
 export SUBSTACK_SAVED_DB_PATH="/path/to/my/custom_database.sqlite"
 # or
 export SUBSTACK_SAVED_DATA_DIR="/path/to/my/data_dir"
 ```
 
-### Which Substack API does syncing saved posts use?
+### Which saved posts haven't I read?
 
-Saved posts are fetched from Substack's newer unified reader API by default, with
-automatic fallback to an older, posts-only API and finally to headless browser
-scraping if needed — you shouldn't normally need to think about this. If you ever
-want to force a specific source (e.g. while troubleshooting), set:
+Filter by reading state on the CLI with `--read-state`, or pass `read_state` to the `list_saved_posts` and `search_saved_posts` MCP tools. In a chat, ask your assistant to "list my unread saved posts".
+
+| State | Posts it matches |
+|-------|------------------|
+| `unread` | You never opened them, and Substack recorded no progress. |
+| `in_progress` | You read part, below the finished threshold. |
+| `finished` | You read past the threshold (default 95%). |
+| `unfinished` | Everything below the threshold: `unread` plus `in_progress`. |
+| `started` | You opened them or read any part. |
+
 ```bash
-export SUBSTACK_SAVED_POSTS_SOURCE="unified"  # or "legacy" or "dom"
+substack-saved-mcp sync --force                      # refresh progress for every post first
+substack-saved-mcp list --read-state unfinished --sort-by minutes_remaining --limit 20
+substack-saved-mcp status                            # unread count and total minutes remaining
 ```
-Leave it unset (or `"auto"`) for the default, self-healing behavior.
 
-### What does a "partial" sync status mean?
+Sorting `unfinished` posts by `minutes_remaining` puts the quickest ones to finish at the top. Each post also reports `is_fully_read` and `minutes_remaining`. Notes have no reading progress.
 
-If Substack rate-limits (HTTP 429) a sync so heavily that a page of results
-can't be fetched even after retrying, the sync keeps whatever it already
-fetched rather than failing outright, and reports `status: partial` (instead
-of `success`) in `substack-saved-mcp status` or the sync tool's response.
-When this happens on a `sync --force`, reconciliation (soft-deleting posts/notes
-no longer in the remote list) is automatically skipped for that run, so a post
-or note that merely couldn't be fetched is never mistaken for one you actually
-unsaved on Substack. Just run `sync` again later — a subsequent successful run
-picks up anything that was missed.
+### How does the tool decide a post is fully read, and how fresh is that?
 
-### How is "fully read" determined, and how fresh is it?
-
-Substack reports a `max_read_progress` high-water mark (0.0–1.0) per saved post; a
-post counts as fully read once that crosses a threshold (default `0.95` — real
-posts top out around `0.98`–`0.9999` rather than an exact `1.0`). Override it with:
+Substack reports a `max_read_progress` high-water mark (0.0 to 1.0) for each saved post. The tool counts a post as fully read once that value reaches a threshold, `0.95` by default, because finished posts on Substack tend to stop around `0.98` to `0.9999` rather than at `1.0`. Change it with:
 ```bash
 export SUBSTACK_SAVED_FULLY_READ_THRESHOLD="0.90"
 ```
-Progress is refreshed whenever a post is re-fetched during sync. An incremental
-sync only touches recently-saved posts, so progress on older posts in your
-backlog can go stale between reads; run `substack-saved-mcp sync --force` to
-refresh it for everything. Notes have no reading-progress concept.
+A sync refreshes progress for each post it fetches. An incremental sync stops at the first posts it already has, so progress on older posts goes stale until you run `substack-saved-mcp sync --force`. A post you finished last week can show as `unread` until then.
+
+### Which Substack API does syncing saved posts use?
+
+Sync tries Substack's unified reader API first. If that fails, it falls back to an older posts-only API, then to headless browser scraping. To force one source while troubleshooting, set:
+```bash
+export SUBSTACK_SAVED_POSTS_SOURCE="unified"  # or "legacy" or "dom"
+```
+Leave it unset, or set `"auto"`, for the default fallback chain.
+
+### What does a "partial" sync status mean?
+
+Substack sometimes rate-limits a sync (HTTP 429) so hard that a page of results fails even after retries. The sync then keeps what it fetched and reports `status: partial` instead of `success`, in `substack-saved-mcp status` and in the sync tool's response. On a `sync --force`, a partial run skips reconciliation, so the tool won't mark a post or note as unsaved because it couldn't fetch it. Run `sync` again later to pick up what it missed.
 
 ### Will a browser window pop up when running as an MCP server?
 
-**No, a visible browser window will not open during normal MCP operations.**
+No. During normal MCP use you won't see a browser window.
 
 - **Read & Search Tools** (`search_saved_posts`, `list_saved_posts`, `get_saved_post`, `search_saved_notes`, `list_saved_notes`, `get_saved_note`, `list_publications`, `list_audiences`, `saved_posts_status`):  
-  Operate 100% offline using the local SQLite database. Zero browser activity.
+  Query the local SQLite database offline. No browser.
 - **Post Sync & Write Tools** (`sync_saved_posts`, `save_post`, `unsave_post`, `get_post_content`):  
-  Run in **headless background mode** using the pre-authenticated session stored in `storage_state.json`.
+  Run headless with the session stored in `storage_state.json`.
 - **Note Sync & Write Tools** (`sync_saved_notes`, `save_note`, `unsave_note`, `get_note_content`):  
-  Never open a browser page at all, headless or otherwise — Substack's notes endpoints are plain authenticated HTTP calls, so these tools only ever make direct API requests using `storage_state.json`.
+  Make direct API requests with `storage_state.json`, with no browser page, headless or visible.
 - **Interactive Login**:  
-  A visible browser window opens **only** when you manually run `substack-saved-mcp login` from your terminal. If your session expires while using an MCP client, the tool will return a clear error message instructing you to re-authenticate via `substack-saved-mcp login` instead of popping open a browser window unexpectedly.
+  A browser window opens only when you run `substack-saved-mcp login` in your terminal. If your session expires while you use an MCP client, the tool returns an error telling you to run `substack-saved-mcp login`.
 
 ### What if I get a Playwright "Executable doesn't exist" error?
 
-If you encounter an error like `BrowserType.launch: Executable doesn't exist` when running commands (especially `login`), it means Playwright hasn't installed its required browsers in the isolated environment.
+An error like `BrowserType.launch: Executable doesn't exist` (often during `login`) means Playwright hasn't installed its browsers in the tool's isolated environment. Run `playwright install` inside that environment.
 
-To fix this, you need to run the `playwright install` command *inside* the environment where the tool is installed. 
-
-For a system-wide tool installation (via `uv tool install`), run:
+For a system-wide install (`uv tool install`):
 ```bash
 ~/.local/share/uv/tools/substack-saved-mcp/bin/playwright install
 ```
 
-If you are using a local development environment (via `uv sync`), run:
+For a development environment (`uv sync`):
 ```bash
 uv run playwright install
 ```
 
-### I edited the source code, but the installed `substack-saved-mcp` command still behaves like the old version. Why?
+### I edited the source code, but the installed `substack-saved-mcp` command still runs the old version. Why?
 
-`uv tool install` copies the package into its own isolated environment at install time — it does **not** track your working tree. If you edited files under `src/` (or pulled new commits) after installing the tool system-wide, the globally installed copy is stale and keeps running the old code, even though `uv run substack-saved-mcp ...` from the repo would use the latest source.
+`uv tool install` copies the package into its own environment at install time and doesn't track your working tree. After you edit files under `src/` or pull new commits, the installed copy keeps running the old code. `uv run substack-saved-mcp ...` from the repo uses your current source.
 
-Reinstall from your current working tree to pick up the changes:
+Reinstall from your working tree to pick up the changes:
 ```bash
 uv tool install . --no-cache --force
 ```
-- `--force` replaces the existing installed version instead of skipping the install because a version is already present.
-- `--no-cache` ensures a fresh build rather than reusing a cached wheel/build artifact from before your edits.
-
-Do this any time after modifying the codebase and before relying on the globally installed `substack-saved-mcp` binary (as opposed to `uv run substack-saved-mcp`, which always reflects the working tree).
+- `--force` replaces the installed version instead of skipping because one is present.
+- `--no-cache` builds fresh instead of reusing a cached wheel from before your edits.

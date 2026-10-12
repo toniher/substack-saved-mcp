@@ -228,6 +228,21 @@ def test_save_post_impl_confirmed_via_api_response_when_button_missing(tmp_path:
     assert post.publication_name == "Some Pub"
 
 
+def test_save_post_impl_skips_dom_click_when_api_confirms(tmp_path: Path):
+    """The bookmark button toggles, so it must not be clicked once the API save
+    has confirmed — clicking an already-saved post would unsave it."""
+    client = _client(tmp_path)
+    button = MockButton()
+    preloads = {"post": {"id": 207627976}, "pub": {"name": "Some Pub"}}
+    pw = MockPlaywrightForImpl(MockPageForImpl(button, preloads=preloads), api_ok=True)
+
+    _, confirmation = client._save_post_impl(
+        url="https://pub.substack.com/p/some-post", playwright_instance=pw
+    )
+    assert confirmation == "confirmed"
+    assert button._clicked is False
+
+
 def test_save_post_impl_skips_api_call_when_post_id_unknown(tmp_path: Path):
     """Without a numeric post_id from window._preloads, the direct API call is
     never attempted (there's nothing correct to key it on) — only the DOM
@@ -820,3 +835,38 @@ def test_probe_api_get_returns_json(tmp_path: Path):
     )
 
     assert result == {"hello": "world"}
+
+
+@pytest.mark.parametrize(
+    "cache_attr", ["_unified_api_cache", "_api_cache", "_dom_cache"]
+)
+def test_cached_posts_pages_do_not_start_playwright(
+    tmp_path: Path, monkeypatch, cache_attr
+):
+    """Each Playwright start/stop that does no work leaks a pending task on
+    Playwright 1.62+ ("Task was destroyed but it is pending!"), so pages already
+    in a cache must be served without starting it."""
+    import substack_saved_mcp.substack_client as sc
+
+    def _fail(*args, **kwargs):
+        raise AssertionError("Playwright started for a cached page")
+
+    monkeypatch.setattr(sc, "_with_playwright", _fail)
+    client = _client(tmp_path)
+    setattr(client, cache_attr, [{"n": i} for i in range(5)])
+    assert client._fetch_saved_posts_page_impl(limit=2, offset=2) == [
+        {"n": 2},
+        {"n": 3},
+    ]
+
+
+def test_cached_notes_pages_do_not_start_playwright(tmp_path: Path, monkeypatch):
+    import substack_saved_mcp.substack_client as sc
+
+    def _fail(*args, **kwargs):
+        raise AssertionError("Playwright started for a cached page")
+
+    monkeypatch.setattr(sc, "_with_playwright", _fail)
+    client = _client(tmp_path)
+    client._notes_api_cache = [{"n": i} for i in range(3)]
+    assert client._fetch_saved_notes_page_impl(limit=2, offset=2) == [{"n": 2}]

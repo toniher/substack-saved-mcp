@@ -271,6 +271,20 @@ class SubstackSavedPostsClient:
         self._ensure_authenticated()
         source = get_saved_posts_source()
 
+        # Serve already-fetched pages without starting Playwright: a start/stop
+        # cycle that does no work leaks a pending task on Playwright 1.62+, which
+        # prints "Task was destroyed but it is pending!" once per page.
+        cached = next(
+            (
+                c
+                for c in (self._unified_api_cache, self._api_cache, self._dom_cache)
+                if c is not None
+            ),
+            None,
+        )
+        if cached is not None:
+            return cached[offset : offset + limit]
+
         def _do_fetch(p):
             api_context_box: dict[str, Any] = {}
 
@@ -281,24 +295,9 @@ class SubstackSavedPostsClient:
                     )
                 return api_context_box["ctx"]
 
-            # Source chain: the unified reader/saved?filter=posts endpoint (the
-            # same one notes uses with filter=notes) is preferred, based on a
-            # live parity comparison run via `compare-saved-apis` against a real
-            # account (see CLAUDE.md): of 1079 posts the unified endpoint
-            # returned, the legacy reader-posts API was missing 95 of them (and
-            # had only 1 the unified endpoint lacked) — legacy silently
-            # truncates when a mid-pagination 429 survives all retries (see
-            # `_fetch_all_saved_via_reader_api`'s `return all_posts if all_posts
-            # else None`, which returns a partial list with no "this is
-            # incomplete" signal). The unified endpoint had a real `saved_at` on
-            # 100% of items, correctly ordered newest-first, and 100% on
-            # `wordcount` (confirming that long-unconfirmed field name). Legacy
-            # is kept as the automatic next fallback for when the unified
-            # endpoint itself is unavailable/rate-limited, then DOM extraction
-            # as the last resort. SUBSTACK_SAVED_POSTS_SOURCE forces a single
-            # source for testing/rollback without a code change. Each source is
-            # fetched once via its own cursor pagination and cached, then sliced
-            # by offset so the caller keeps a simple offset/limit interface.
+            # Try unified, then legacy, then DOM scraping (PLAN.md § Evidence has
+            # why unified goes first). Each source is fetched once, cached, and
+            # sliced by offset; SUBSTACK_SAVED_POSTS_SOURCE forces a single one.
             try:
                 if (
                     source in ("auto", "unified")
@@ -616,6 +615,10 @@ class SubstackSavedPostsClient:
         self, limit: int = 50, offset: int = 0, playwright_instance: Any = None
     ) -> list[dict[str, Any]]:
         self._ensure_authenticated()
+
+        # Same as posts: don't start Playwright just to slice a cached list.
+        if self._notes_api_cache is not None:
+            return self._notes_api_cache[offset : offset + limit]
 
         def _do_fetch(p):
             if self._notes_api_cache is None and not self._notes_api_failed:
@@ -953,10 +956,9 @@ class SubstackSavedPostsClient:
             published_at = post_obj.get("post_date")
             audience = post_obj.get("audience")
 
-            toggle_status = self._click_bookmark_toggle(page)
-
-            # Direct API call, keyed by the real numeric post_id, as an independent
-            # (and generally more reliable) confirmation channel than the DOM click.
+            # Direct API call, keyed by the real numeric post_id, first. The DOM
+            # click is only a fallback: it toggles, so clicking an already-saved
+            # post's button would unsave it.
             api_confirmed = False
             if post_id is not None:
                 try:
@@ -971,15 +973,14 @@ class SubstackSavedPostsClient:
                 except Exception:
                     pass
 
+            confirmation = (
+                "confirmed" if api_confirmed else self._click_bookmark_toggle(page)
+            )
+
             # Save updated storage state
             context.storage_state(path=str(self.state_path))
             browser.close()
 
-            confirmation = (
-                "confirmed"
-                if (api_confirmed or toggle_status == "confirmed")
-                else toggle_status
-            )
             saved_post = SavedPost(
                 substack_post_id=str(post_id) if post_id is not None else None,
                 url=clean_url,

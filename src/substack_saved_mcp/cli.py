@@ -1,6 +1,5 @@
 """Command Line Interface (CLI) for Substack Saved Posts MCP & Sync tool."""
 
-import itertools
 import json
 import logging
 import re
@@ -12,11 +11,6 @@ import click
 
 from substack_saved_mcp import __version__
 from substack_saved_mcp.config import get_storage_state_path
-from substack_saved_mcp.content_utils import (
-    format_note_for_llm,
-    format_post_for_llm,
-    html_to_llm_text,
-)
 from substack_saved_mcp.database import (
     get_note,
     get_post,
@@ -56,9 +50,13 @@ from substack_saved_mcp.substack_client import (
     SubstackSavedPostsClient,
     perform_interactive_login,
 )
+from substack_saved_mcp.sync import (
+    ContentUnavailableError,
+    load_note_content,
+    load_post_content,
+)
 from substack_saved_mcp.sync import sync_saved_notes as run_sync_notes
 from substack_saved_mcp.sync import sync_saved_posts as run_sync
-from substack_saved_mcp.url_utils import canonicalize_url
 
 logger = logging.getLogger(__name__)
 
@@ -122,9 +120,8 @@ def sync(force: bool, only: str | None) -> None:
 
     if only is None:
         # Fetching the full saved-posts list can itself trigger rate limiting
-        # that would otherwise make the very next request (the notes fetch)
-        # 429 through all its retries too - see the identical rationale on
-        # compare_saved_apis(). Pause to let that limit cool down.
+        # that would make the very next request (the notes fetch) 429 through
+        # all its retries too. Pause to let that limit cool down.
         cooldown = (
             15 if (posts_ok and getattr(result, "status", None) == "partial") else 5
         )
@@ -301,7 +298,7 @@ def unsave_note(url_or_id: str) -> None:
 )
 @click.option(
     "--read-state",
-    type=click.Choice(["unread", "in_progress", "finished", "started"]),
+    type=click.Choice(["unread", "in_progress", "finished", "unfinished", "started"]),
     help="Filter by reading progress.",
 )
 @click.option("--limit", default=10, help="Maximum search results.")
@@ -372,7 +369,7 @@ def search(
 )
 @click.option(
     "--read-state",
-    type=click.Choice(["unread", "in_progress", "finished", "started"]),
+    type=click.Choice(["unread", "in_progress", "finished", "unfinished", "started"]),
     help="Filter by reading progress.",
 )
 @click.option(
@@ -597,57 +594,10 @@ def get_content(url_or_id: str, no_cache: bool) -> None:
     if not post:
         click.secho(f"Post '{url_or_id}' not found in local cache.", fg="yellow")
         return
-
-    if post.content_text:
-        click.echo(
-            format_post_for_llm(
-                title=post.title,
-                publication_name=post.publication_name,
-                url=post.url,
-                body_text=post.content_text,
-                author_name=post.author_name,
-                published_at=post.published_at,
-            )
-        )
-        return
-
-    click.echo(f"Fetching full content for '{post.title}'...", err=True)
-    client = SubstackSavedPostsClient()
-    try:
-        result = client.fetch_post_content(post.url)
-    except AuthRequiredError as e:
-        click.secho(f"Authentication required: {e}", fg="yellow")
-        return
-    except Exception as e:
-        click.secho(f"Error fetching content: {e}", fg="red")
-        return
-
-    body_html = result.get("body_html")
-    if not body_html:
-        click.secho(
-            "Could not find this post's full content on its page (Substack may have "
-            "changed how it embeds it, or this post is paywalled beyond your account's "
-            "access). Run 'substack-saved-mcp inspect-network' while opening this "
-            f"post ({post.url}) in the browser so we can capture the real content "
-            "source, then this command can be updated.",
-            fg="yellow",
-        )
-        return
-
-    body_text = html_to_llm_text(body_html)
-    if not no_cache:
-        post.content_text = body_text
-        post = upsert_post(post)
-
-    click.echo(
-        format_post_for_llm(
-            title=post.title,
-            publication_name=post.publication_name,
-            url=post.url,
-            body_text=body_text,
-            author_name=post.author_name,
-            published_at=post.published_at,
-        )
+    if not post.content_text:
+        click.echo(f"Fetching full content for '{post.title}'...", err=True)
+    _echo_content(
+        lambda: load_post_content(post, SubstackSavedPostsClient, store=not no_cache)
     )
 
 
@@ -670,67 +620,27 @@ def get_note_content(url_or_id: str, no_cache: bool) -> None:
     if not note:
         click.secho(f"Note '{url_or_id}' not found in local cache.", fg="yellow")
         return
-
-    if note.body_text:
+    if not note.body_text:
         click.echo(
-            format_note_for_llm(
-                author_name=note.author_name,
-                author_handle=note.author_handle,
-                url=note.url,
-                body_text=note.body_text,
-                posted_at=note.posted_at,
-                restacked_post_title=note.restacked_post_title,
-                restacked_post_url=note.restacked_post_url,
-            )
+            f"Fetching full content for note by @{note.author_handle}...", err=True
         )
-        return
+    _echo_content(
+        lambda: load_note_content(note, SubstackSavedPostsClient, store=not no_cache)
+    )
 
-    if not note.url:
-        click.secho(
-            f"Note '{url_or_id}' has no known permalink; cannot fetch its content.",
-            fg="yellow",
-        )
-        return
 
-    click.echo(f"Fetching full content for note by @{note.author_handle}...", err=True)
-    client = SubstackSavedPostsClient()
+def _echo_content(load) -> None:
+    """Print load()'s formatted content, or the reason it couldn't be fetched."""
     try:
-        result = client.fetch_note_content(note.url)
+        _, content, _ = load()
     except AuthRequiredError as e:
         click.secho(f"Authentication required: {e}", fg="yellow")
-        return
+    except ContentUnavailableError as e:
+        click.secho(str(e), fg="yellow")
     except Exception as e:
         click.secho(f"Error fetching content: {e}", fg="red")
-        return
-
-    body_text = result.get("body_text")
-    if not body_text:
-        click.secho(
-            "Could not find this note's content via Substack's reader API. Run "
-            "'substack-saved-mcp inspect-network' while opening this note "
-            f"({note.url}) in the browser so we can capture the real content "
-            "source, then this command can be updated.",
-            fg="yellow",
-        )
-        return
-
-    if not no_cache:
-        note.body_text = body_text
-        note.body_raw = result.get("body_raw")
-        note.body_format = result.get("body_format")
-        note = upsert_note(note)
-
-    click.echo(
-        format_note_for_llm(
-            author_name=note.author_name,
-            author_handle=note.author_handle,
-            url=note.url,
-            body_text=body_text,
-            posted_at=note.posted_at,
-            restacked_post_title=note.restacked_post_title,
-            restacked_post_url=note.restacked_post_url,
-        )
-    )
+    else:
+        click.echo(content)
 
 
 _INSPECT_URL_PATTERN = (
@@ -908,162 +818,6 @@ def probe_api(url: str, out_path: str | None) -> None:
         click.echo(f"Response written to {out_path}")
     else:
         click.echo(text)
-
-
-# Fields parse_remote_post() reads off a unified-endpoint post object, used by
-# compare-saved-apis to report per-field presence without printing post content.
-_UNIFIED_POST_FIELDS = (
-    "id",
-    "canonical_url",
-    "title",
-    "post_date",
-    "saved_at",
-    "audience",
-    "description",
-    "subtitle",
-    "cover_image",
-    "wordcount",
-    "word_count",
-    "words",
-    "read_progress",
-    "max_read_progress",
-    "is_viewed",
-)
-
-
-@cli.command(name="compare-saved-apis")
-@click.option(
-    "--out",
-    "out_path",
-    type=click.Path(dir_okay=False),
-    help=(
-        "Write the full report (including mismatched canonical URLs) as JSON to "
-        "this file. Without it, only aggregate counts/percentages are printed — "
-        "no post URLs or content."
-    ),
-)
-def compare_saved_apis(out_path: str | None) -> None:
-    """Fetch the full saved-posts list from both the legacy and unified reader
-    APIs and report parity: counts, set differences, per-field presence on the
-    unified payload, and bookmark-timestamp/ordering — the evidence needed to
-    decide whether posts can migrate off the legacy reader-posts API.
-    """
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        click.secho("Playwright not installed.", fg="red")
-        return
-
-    client = SubstackSavedPostsClient()
-    try:
-        client._ensure_authenticated()
-    except AuthRequiredError as e:
-        click.secho(f"Authentication required: {e}", fg="yellow")
-        return
-
-    with sync_playwright() as p:
-        api_context = p.request.new_context(storage_state=str(client.state_path))
-        try:
-            click.echo("Fetching via legacy reader-posts API...")
-            legacy_posts = client._fetch_all_saved_via_reader_api(api_context) or []
-
-            # This tool runs once, interactively, rather than in a background
-            # sync loop, so it can afford to be far more patient than the
-            # default sync retry policy: pause briefly before the second full
-            # paginated fetch (fetching legacy's full list can itself trigger
-            # rate limiting that would otherwise make the very next request
-            # 429 through all retries and be misread as "unified has no
-            # posts"), and retry the unified fetch harder (max_retries=6,
-            # exponential backoff up to ~30s per attempt) before giving up.
-            click.echo("Pausing briefly before the unified reader/saved API...")
-            time.sleep(5)
-            click.echo("Fetching via unified reader/saved API...")
-            unified_items = (
-                client._fetch_all_saved_posts_via_unified_api(
-                    api_context, max_retries=6
-                )
-                or []
-            )
-        except AuthRequiredError as e:
-            click.secho(f"Authentication required: {e}", fg="yellow")
-            return
-
-    legacy_urls = {
-        canonicalize_url(item.get("canonical_url") or "") for item in legacy_posts
-    }
-    legacy_urls.discard("")
-    unified_posts = [item.get("post") or {} for item in unified_items]
-    unified_urls = {
-        canonicalize_url(post.get("canonical_url") or post.get("url") or "")
-        for post in unified_posts
-    }
-    unified_urls.discard("")
-
-    missing_from_unified = legacy_urls - unified_urls
-    missing_from_legacy = unified_urls - legacy_urls
-
-    n_unified = len(unified_posts) or 1
-    field_presence = {
-        field: sum(1 for post in unified_posts if post.get(field))
-        for field in _UNIFIED_POST_FIELDS
-    }
-
-    saved_ats = [post.get("saved_at") for post in unified_posts if post.get("saved_at")]
-    ordered = all(a >= b for a, b in itertools.pairwise(saved_ats))
-
-    if legacy_posts and not unified_items:
-        click.echo("")
-        click.secho(
-            "Unified API returned 0 posts while legacy returned "
-            f"{len(legacy_posts)} — before reading this as 'the endpoint lacks "
-            "posts data', re-run compare-saved-apis on its own (not right "
-            "after another full sync/fetch): a 429 that survives every retry "
-            "reads identically to a genuinely empty/unavailable endpoint, and "
-            "the large legacy fetch just before it can trigger exactly that.",
-            fg="yellow",
-        )
-
-    click.echo("")
-    click.echo(f"Legacy reader-posts API : {len(legacy_posts)} posts")
-    click.echo(f"Unified reader/saved API: {len(unified_items)} posts")
-    click.echo(f"In both                : {len(legacy_urls & unified_urls)}")
-    click.echo(f"Only in legacy          : {len(missing_from_unified)}")
-    click.echo(f"Only in unified         : {len(missing_from_legacy)}")
-    click.echo("")
-    click.echo("Unified payload field presence:")
-    for field in _UNIFIED_POST_FIELDS:
-        pct = 100 * field_presence[field] / n_unified
-        click.echo(
-            f"  {field:<16} {field_presence[field]:>5}/{len(unified_posts):<5} ({pct:5.1f}%)"
-        )
-    click.echo("")
-    if saved_ats:
-        click.echo(
-            f"post.saved_at present on {len(saved_ats)}/{len(unified_posts)} items; "
-            f"{'monotonically newest-first' if ordered else 'NOT monotonically ordered'}."
-        )
-    else:
-        click.secho(
-            "No post.saved_at found anywhere in the unified payload — a real "
-            "bookmark timestamp for posts may be absent from this endpoint.",
-            fg="yellow",
-        )
-
-    if out_path:
-        report = {
-            "legacy_count": len(legacy_posts),
-            "unified_count": len(unified_items),
-            "overlap_count": len(legacy_urls & unified_urls),
-            "only_in_legacy": sorted(missing_from_unified),
-            "only_in_unified": sorted(missing_from_legacy),
-            "unified_field_presence": field_presence,
-            "unified_field_presence_denominator": len(unified_posts),
-            "saved_at_present_count": len(saved_ats),
-            "saved_at_ordered_newest_first": ordered if saved_ats else None,
-        }
-        with open(out_path, "w") as f:
-            json.dump(report, f, indent=2)
-        click.echo(f"\nFull report (including mismatched URLs) written to {out_path}")
 
 
 if __name__ == "__main__":

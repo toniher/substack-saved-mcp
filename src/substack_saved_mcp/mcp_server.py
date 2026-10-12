@@ -5,16 +5,10 @@ from typing import Any
 
 from fastmcp import FastMCP
 
-from substack_saved_mcp.content_utils import (
-    format_note_for_llm,
-    format_post_for_llm,
-    html_to_llm_text,
-)
 from substack_saved_mcp.database import (
     get_note,
     get_post,
     get_status,
-    init_db,
     list_notes,
     list_posts,
     search_notes,
@@ -44,6 +38,11 @@ from substack_saved_mcp.substack_client import (
     AuthRequiredError,
     SubstackSavedPostsClient,
 )
+from substack_saved_mcp.sync import (
+    ContentUnavailableError,
+    load_note_content,
+    load_post_content,
+)
 from substack_saved_mcp.sync import sync_saved_notes as run_sync_notes
 from substack_saved_mcp.sync import sync_saved_posts as run_sync
 
@@ -65,14 +64,17 @@ def search_saved_posts(
 ) -> list[PostSummary]:
     """Perform full-text FTS5 search across cached saved posts.
 
-    Searches title, excerpt, publication name, author, and content text.
+    Searches title, excerpt, publication name, author, and content text (content
+    is only present for posts fetched via get_post_content). query uses SQLite
+    FTS5 syntax; a malformed query falls back to a substring match. Date filters
+    take ISO 8601 strings (e.g. "2026-01-31").
     Allows filtering by publication name, audience tier (see list_audiences for
     cached values, e.g. "everyone", "only_paid"), original post date
     (published_at), saved date (saved_at), and read_state ('unread',
-    'in_progress', 'finished', or 'started' — a post is 'finished' once its
+    'in_progress', 'finished', 'unfinished' (unread + in_progress), or
+    'started' — a post is 'finished' once its
     high-water reading progress crosses a threshold, default 0.95).
     """
-    init_db()
     return search_posts(
         query=query,
         publication=publication,
@@ -100,10 +102,9 @@ def list_saved_posts(
     sort_by can be 'saved_at', 'published_at', 'read_progress', or 'minutes_remaining'.
     audience filters by tier (see list_audiences for cached values, e.g. "everyone", "only_paid").
     read_state filters by reading progress: 'unread', 'in_progress', 'finished',
-    or 'started' — a post is 'finished' once its high-water reading progress
+    'unfinished' (unread + in_progress), or 'started' — a post is 'finished' once its high-water reading progress
     crosses a threshold, default 0.95.
     """
-    init_db()
     return list_posts(
         limit=limit,
         offset=offset,
@@ -117,8 +118,10 @@ def list_saved_posts(
 
 @mcp.tool()
 def get_saved_post(url_or_id: str) -> SavedPost | None:
-    """Retrieve full cached post details, timestamps (published_at and saved_at), and content by URL or local ID."""
-    init_db()
+    """Retrieve full cached post details, timestamps (published_at and saved_at), and content by URL, local ID, or Substack post ID.
+
+    content_text is empty until get_post_content has fetched the post.
+    """
     return get_post(url_or_id)
 
 
@@ -127,14 +130,13 @@ def save_post(url: str) -> dict[str, Any]:
     """Bookmark a Substack post remotely on Substack and save it to the local cache.
 
     Requires an active authenticated Substack session (run 'substack-saved-mcp login' if expired).
-    Remote confirmation is best-effort: Substack's bookmark button markup isn't
-    officially documented, so this detects whether the button's rendered state
-    provably changed after clicking. remote_confirmed=False means the post is
+    Confirmation comes from Substack's save API (keyed by the post's numeric ID,
+    read from the page) or, failing that, from a best-effort bookmark-button
+    click whose rendered state is checked. remote_confirmed=False means the post is
     still cached locally, but the tool could not verify the bookmark was
     actually created on Substack's side — a subsequent 'sync --force' will
     correct the local cache if the remote save didn't actually happen.
     """
-    init_db()
     client = SubstackSavedPostsClient()
     saved_model, confirmation = client.save_post(url)
     updated_db_post = upsert_post(saved_model)
@@ -161,7 +163,6 @@ def unsave_post(url_or_id: str) -> dict[str, Any]:
     means the post was still soft-deleted locally, but the tool could not
     verify the unbookmark on Substack's side.
     """
-    init_db()
     post = get_post(url_or_id)
     if not post:
         return {
@@ -207,72 +208,26 @@ def get_post_content(url_or_id: str, force_refetch: bool = False) -> dict[str, A
     message suggesting the caller run 'substack-saved-mcp inspect-network' while
     opening the post so the real content source can be captured.
     """
-    init_db()
     post = get_post(url_or_id)
     if not post:
         return {
             "success": False,
             "message": f"Post '{url_or_id}' not found in local cache.",
         }
-
-    if post.content_text and not force_refetch:
-        return {
-            "success": True,
-            "post": post,
-            "content": format_post_for_llm(
-                title=post.title,
-                publication_name=post.publication_name,
-                url=post.url,
-                body_text=post.content_text,
-                author_name=post.author_name,
-                published_at=post.published_at,
-            ),
-            "cached": True,
-        }
-
-    client = SubstackSavedPostsClient()
     try:
-        result = client.fetch_post_content(post.url)
+        post, content, cached = load_post_content(
+            post, SubstackSavedPostsClient, force_refetch=force_refetch
+        )
     except AuthRequiredError as e:
         return {"success": False, "message": str(e)}
-
-    body_html = result.get("body_html")
-    if not body_html:
-        return {
-            "success": False,
-            "post": post,
-            "message": (
-                "Could not find this post's full content on its page. Substack may "
-                "have changed how it embeds it, or this post is paywalled beyond "
-                f"this account's access. Run 'substack-saved-mcp inspect-network' "
-                f"while opening {post.url} in the browser so the real content "
-                "source can be captured, then this tool can be updated."
-            ),
-        }
-
-    body_text = html_to_llm_text(body_html)
-    post.content_text = body_text
-    updated_post = upsert_post(post)
-
-    return {
-        "success": True,
-        "post": updated_post,
-        "content": format_post_for_llm(
-            title=updated_post.title,
-            publication_name=updated_post.publication_name,
-            url=updated_post.url,
-            body_text=body_text,
-            author_name=updated_post.author_name,
-            published_at=updated_post.published_at,
-        ),
-        "cached": False,
-    }
+    except ContentUnavailableError as e:
+        return {"success": False, "post": post, "message": str(e)}
+    return {"success": True, "post": post, "content": content, "cached": cached}
 
 
 @mcp.tool()
 def list_publications() -> list[PublicationSummary]:
     """List all publications in local cache with post counts."""
-    init_db()
     return db_list_publications()
 
 
@@ -284,14 +239,12 @@ def list_audiences() -> list[AudienceSummary]:
     hardcoded enum, since Substack's audience values aren't officially documented
     and may vary or grow over time.
     """
-    init_db()
     return db_list_audiences()
 
 
 @mcp.tool()
 def saved_posts_status() -> SavedPostsStatus:
     """Return cache statistics, database path, and last sync run status."""
-    init_db()
     return get_status()
 
 
@@ -299,7 +252,13 @@ def saved_posts_status() -> SavedPostsStatus:
 def sync_saved_posts(force: bool = False) -> SyncRun:
     """Trigger incremental or full resync of saved posts from Substack account into local SQLite cache.
 
-    Requires an active authenticated Substack session.
+    Incremental (default) stops early once it reaches already-cached posts, so
+    older posts' reading progress isn't refreshed. force=True fetches the whole
+    list, refreshes every post, and soft-deletes local posts no longer saved on
+    Substack. Returns a SyncRun whose status is 'success', 'partial' (the fetch
+    was truncated, e.g. by rate limiting, and reconciliation was skipped),
+    'auth_required' (run 'substack-saved-mcp login'), or 'failed'. Requires an
+    active authenticated Substack session and can take minutes on large accounts.
     """
     return run_sync(force=force)
 
@@ -317,11 +276,11 @@ def search_saved_notes(
     """Perform full-text FTS5 search across cached saved notes.
 
     Searches body text, author name/handle, and (for restacks) the attached
-    post's title. Allows filtering by author (name or handle), original note
-    date (posted_at), and saved date (saved_at). Notes lack a bookmark
-    timestamp on Substack's side, so saved_at is typically None.
+    post's title. query uses SQLite FTS5 syntax. Allows filtering by author
+    (name or handle) and original note date (posted_after/posted_before, ISO
+    8601 strings). Substack exposes no bookmark time for notes, so saved_at is
+    always None and saved_after/saved_before match nothing.
     """
-    init_db()
     return search_notes(
         query=query,
         author=author,
@@ -343,10 +302,10 @@ def list_saved_notes(
 ) -> list[NoteSummary]:
     """List cached saved notes with pagination and optional author/restack filters.
 
-    sort_by can be 'saved_at' (when note was bookmarked) or 'posted_at' (when
-    note was posted). restacks_only limits results to notes that restack a post.
+    sort_by can be 'posted_at' (when the note was posted) or 'saved_at' (always
+    None for notes, so it gives no meaningful order). restacks_only limits
+    results to notes that restack a post.
     """
-    init_db()
     return list_notes(
         limit=limit,
         offset=offset,
@@ -360,7 +319,6 @@ def list_saved_notes(
 @mcp.tool()
 def get_saved_note(url_or_id: str) -> SavedNote | None:
     """Retrieve full cached note details (author, body, engagement counts) by URL or local ID."""
-    init_db()
     return get_note(url_or_id)
 
 
@@ -374,7 +332,6 @@ def save_note(url: str) -> dict[str, Any]:
     Substack's side — a subsequent 'sync --force' will correct the local cache
     if the remote save didn't actually happen.
     """
-    init_db()
     client = SubstackSavedPostsClient()
     saved_model, confirmation = client.save_note(url)
     updated_db_note = upsert_note(saved_model)
@@ -385,7 +342,7 @@ def save_note(url: str) -> dict[str, Any]:
     }
     if confirmation != "confirmed":
         result["warning"] = (
-            f"Could not confirm the bookmark toggle on Substack's page (status: {confirmation})."
+            f"Could not confirm the save with Substack (status: {confirmation})."
         )
     return result
 
@@ -399,7 +356,6 @@ def unsave_note(url_or_id: str) -> dict[str, Any]:
     soft-deleted locally, but the tool could not verify the unbookmark on
     Substack's side.
     """
-    init_db()
     note = get_note(url_or_id)
     if not note:
         return {
@@ -419,7 +375,7 @@ def unsave_note(url_or_id: str) -> dict[str, Any]:
     updated_note = soft_delete_note(note.id) if note.id is not None else None
     message = f"Successfully unsaved note by @{note.author_handle} locally."
     if confirmation != "confirmed":
-        message += f" Warning: could not confirm the removal on Substack's page (status: {confirmation})."
+        message += f" Warning: could not confirm the removal with Substack (status: {confirmation})."
     return {
         "success": True,
         "message": message,
@@ -437,82 +393,33 @@ def get_note_content(url_or_id: str, force_refetch: bool = False) -> dict[str, A
     reader API (no browser page needed) and caches the result. Requires an
     active authenticated Substack session.
     """
-    init_db()
     note = get_note(url_or_id)
     if not note:
         return {
             "success": False,
             "message": f"Note '{url_or_id}' not found in local cache.",
         }
-
-    if note.body_text and not force_refetch:
-        return {
-            "success": True,
-            "note": note,
-            "content": format_note_for_llm(
-                author_name=note.author_name,
-                author_handle=note.author_handle,
-                url=note.url,
-                body_text=note.body_text,
-                posted_at=note.posted_at,
-                restacked_post_title=note.restacked_post_title,
-                restacked_post_url=note.restacked_post_url,
-            ),
-            "cached": True,
-        }
-
-    if not note.url:
-        return {
-            "success": False,
-            "note": note,
-            "message": f"Note '{url_or_id}' has no known permalink; cannot fetch its content.",
-        }
-
-    client = SubstackSavedPostsClient()
     try:
-        result = client.fetch_note_content(note.url)
+        note, content, cached = load_note_content(
+            note, SubstackSavedPostsClient, force_refetch=force_refetch
+        )
     except AuthRequiredError as e:
         return {"success": False, "message": str(e)}
-
-    body_text = result.get("body_text")
-    if not body_text:
-        return {
-            "success": False,
-            "note": note,
-            "message": (
-                "Could not find this note's content via Substack's reader API. Run "
-                "'substack-saved-mcp inspect-network' while opening this note "
-                f"({note.url}) in the browser so the real content source can be "
-                "captured, then this tool can be updated."
-            ),
-        }
-
-    note.body_text = body_text
-    note.body_raw = result.get("body_raw")
-    note.body_format = result.get("body_format")
-    updated_note = upsert_note(note)
-
-    return {
-        "success": True,
-        "note": updated_note,
-        "content": format_note_for_llm(
-            author_name=updated_note.author_name,
-            author_handle=updated_note.author_handle,
-            url=updated_note.url,
-            body_text=body_text,
-            posted_at=updated_note.posted_at,
-            restacked_post_title=updated_note.restacked_post_title,
-            restacked_post_url=updated_note.restacked_post_url,
-        ),
-        "cached": False,
-    }
+    except ContentUnavailableError as e:
+        return {"success": False, "note": note, "message": str(e)}
+    return {"success": True, "note": note, "content": content, "cached": cached}
 
 
 @mcp.tool()
 def sync_saved_notes(force: bool = False) -> SyncRun:
     """Trigger incremental or full resync of saved notes from Substack account into local SQLite cache.
 
-    Requires an active authenticated Substack session.
+    Incremental (default) stops early once it reaches notes already saved
+    locally. force=True fetches the whole list and soft-deletes local notes no
+    longer saved on Substack. Returns a SyncRun whose status is 'success',
+    'partial' (the fetch was truncated, e.g. by rate limiting, and
+    reconciliation was skipped), 'auth_required' (run 'substack-saved-mcp
+    login'), or 'failed'. Requires an active authenticated Substack session.
     """
     return run_sync_notes(force=force)
 
@@ -521,7 +428,6 @@ def sync_saved_notes(force: bool = False) -> SyncRun:
 @mcp.resource("substack://posts/{post_id}")
 def get_post_resource(post_id: str) -> str:
     """Resource returning JSON representation of a specific saved post by ID or URL."""
-    init_db()
     post = get_post(post_id)
     if not post:
         return json.dumps({"error": f"Post '{post_id}' not found."})
@@ -531,7 +437,6 @@ def get_post_resource(post_id: str) -> str:
 @mcp.resource("substack://publications")
 def get_publications_resource() -> str:
     """Resource returning JSON list of cached Substack publications."""
-    init_db()
     pubs = db_list_publications()
     return json.dumps([p.model_dump() for p in pubs])
 
@@ -539,7 +444,6 @@ def get_publications_resource() -> str:
 @mcp.resource("substack://notes/{note_id}")
 def get_note_resource(note_id: str) -> str:
     """Resource returning JSON representation of a specific saved note by ID or URL."""
-    init_db()
     note = get_note(note_id)
     if not note:
         return json.dumps({"error": f"Note '{note_id}' not found."})
@@ -547,5 +451,5 @@ def get_note_resource(note_id: str) -> str:
 
 
 def run_server() -> None:
-    """Run FastMCP server over stdio transport."""
+    """Run FastMCP server over stdio transport (`serve` initializes the DB first)."""
     mcp.run(transport="stdio")

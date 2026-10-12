@@ -734,6 +734,7 @@ def _seed_progress_posts(db_path: Path) -> None:
         ("unread", {"Unread Post"}),
         ("in_progress", {"In Progress Post"}),
         ("finished", {"Finished Post"}),
+        ("unfinished", {"Unread Post", "Opened Not Scrolled", "In Progress Post"}),
         ("started", {"Opened Not Scrolled", "In Progress Post", "Finished Post"}),
     ],
 )
@@ -749,6 +750,7 @@ def test_list_posts_filters_by_read_state(temp_db: Path, read_state, expected_ti
         ("unread", {"Unread Post"}),
         ("in_progress", {"In Progress Post"}),
         ("finished", {"Finished Post"}),
+        ("unfinished", {"Unread Post", "Opened Not Scrolled", "In Progress Post"}),
         ("started", {"Opened Not Scrolled", "In Progress Post", "Finished Post"}),
     ],
 )
