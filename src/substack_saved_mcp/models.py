@@ -50,6 +50,7 @@ class SavedPost(BaseModel):
     read_progress: float | None = None  # current scroll position, 0.0-1.0
     max_read_progress: float | None = None  # high-water mark, 0.0-1.0
     is_viewed: int = 0  # 1 = post was opened at least once
+    seen_at: str | None = None  # ISO-8601 UTC last view time (reading history)
     created_at: str | None = None
     updated_at: str | None = None
 
@@ -85,6 +86,7 @@ class PostSummary(BaseModel):
     read_progress: float | None = None
     max_read_progress: float | None = None
     is_viewed: int = 0
+    seen_at: str | None = None
 
     @computed_field
     @property
@@ -189,7 +191,7 @@ class SyncRun(BaseModel):
     completed_at: str | None = None
     status: str  # 'success', 'partial', 'failed', 'auth_required'
     sync_mode: str = "incremental"  # 'incremental' or 'full'
-    entity: str = "post"  # 'post' or 'note'
+    entity: str = "post"  # 'post', 'note', or 'history'
     fetched_count: int = 0
     upserted_count: int = 0
     reconciled_count: int = (

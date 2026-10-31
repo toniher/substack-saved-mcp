@@ -43,6 +43,7 @@ from substack_saved_mcp.sync import (
     load_note_content,
     load_post_content,
 )
+from substack_saved_mcp.sync import sync_reading_history as run_sync_history
 from substack_saved_mcp.sync import sync_saved_notes as run_sync_notes
 from substack_saved_mcp.sync import sync_saved_posts as run_sync
 
@@ -61,8 +62,12 @@ def search_saved_posts(
     saved_before: str | None = None,
     read_state: str | None = None,
     limit: int = 20,
+    history: bool = False,
 ) -> list[PostSummary]:
     """Perform full-text FTS5 search across cached saved posts.
+
+    history=True searches the reading history instead: posts viewed on Substack
+    (seen_at set), saved or not (is_saved tells which).
 
     Searches title, excerpt, publication name, author, and content text (content
     is only present for posts fetched via get_post_content). query uses SQLite
@@ -85,6 +90,8 @@ def search_saved_posts(
         saved_before=saved_before,
         read_state=read_state,
         limit=limit,
+        is_saved_only=not history,
+        seen_only=history,
     )
 
 
@@ -95,11 +102,15 @@ def list_saved_posts(
     publication: str | None = None,
     audience: str | None = None,
     read_state: str | None = None,
-    sort_by: str = "saved_at",
+    sort_by: str | None = None,
+    history: bool = False,
 ) -> list[PostSummary]:
     """List cached saved posts with pagination and optional publication/audience filters.
 
-    sort_by can be 'saved_at', 'published_at', 'read_progress', or 'minutes_remaining'.
+    history=True lists the reading history instead: posts viewed on Substack
+    (seen_at set), saved or not (is_saved tells which), newest view first.
+    sort_by can be 'saved_at' (default), 'published_at', 'read_progress',
+    'minutes_remaining', or 'seen_at' (default with history=True).
     audience filters by tier (see list_audiences for cached values, e.g. "everyone", "only_paid").
     read_state filters by reading progress: 'unread', 'in_progress', 'finished',
     'unfinished' (unread + in_progress), or 'started' — a post is 'finished' once its high-water reading progress
@@ -111,15 +122,18 @@ def list_saved_posts(
         publication=publication,
         audience=audience,
         read_state=read_state,
-        sort_by=sort_by,
-        is_saved_only=True,
+        sort_by=sort_by or ("seen_at" if history else "saved_at"),
+        is_saved_only=not history,
+        seen_only=history,
     )
 
 
 @mcp.tool()
 def get_saved_post(url_or_id: str) -> SavedPost | None:
-    """Retrieve full cached post details, timestamps (published_at and saved_at), and content by URL, local ID, or Substack post ID.
+    """Retrieve full cached post details, timestamps (published_at and saved_at), and content by URL or local ID.
 
+    An all-digit value is always treated as the local ID, so a numeric Substack
+    post ID will not match; pass the post URL instead.
     content_text is empty until get_post_content has fetched the post.
     """
     return get_post(url_or_id)
@@ -261,6 +275,19 @@ def sync_saved_posts(force: bool = False) -> SyncRun:
     active authenticated Substack session and can take minutes on large accounts.
     """
     return run_sync(force=force)
+
+
+@mcp.tool()
+def sync_reading_history(force: bool = False) -> SyncRun:
+    """Sync the reading history (posts viewed on Substack, saved or not) into the local cache.
+
+    Fills seen_at and reading progress; never changes a cached post's saved
+    state. Unsaved viewed posts are stored with is_saved=0 and only show up via
+    history=True on list_saved_posts/search_saved_posts. force=True walks the
+    whole history instead of stopping at already-cached views. Status is
+    'success', 'partial', 'auth_required', or 'failed'.
+    """
+    return run_sync_history(force=force)
 
 
 @mcp.tool()

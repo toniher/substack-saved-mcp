@@ -85,6 +85,20 @@ class AuthRequiredError(SubstackClientError):
     pass
 
 
+def _enrich_reader_posts(data: dict[str, Any]) -> None:
+    """Attach each legacy reader-API post's ``publication`` object (from the
+    response's ``publications`` array, by ``publication_id``) and ``author_name``
+    (from ``publishedBylines``) in place, so parse_remote_post can read them."""
+    pubs_by_id = {pub.get("id"): pub for pub in (data.get("publications") or [])}
+    for post in data.get("posts") or []:
+        pub = pubs_by_id.get(post.get("publication_id"))
+        if pub:
+            post["publication"] = pub
+        bylines = post.get("publishedBylines") or []
+        if bylines and isinstance(bylines[0], dict) and bylines[0].get("name"):
+            post.setdefault("author_name", bylines[0]["name"])
+
+
 def _require_https(url: str) -> None:
     """Reject non-HTTPS URLs before an authenticated Playwright page navigates to
     them, closing the file:// and internal-http(s) SSRF path a caller-supplied
@@ -204,6 +218,10 @@ class SubstackSavedPostsClient:
         self._notes_api_cache: list[dict[str, Any]] | None = None
         self._notes_api_failed: bool = False
         self._notes_api_truncated: bool = False
+        self._history_api_cache: list[dict[str, Any]] | None = None
+        self._history_api_failed: bool = False
+        self._history_api_truncated: bool = False
+        self._history_api_capped: bool = False
 
     def reset_cache(self) -> None:
         """Reset cached posts and notes extraction (reader API and DOM fallback).
@@ -223,6 +241,10 @@ class SubstackSavedPostsClient:
         self._notes_api_cache = None
         self._notes_api_failed = False
         self._notes_api_truncated = False
+        self._history_api_cache = None
+        self._history_api_failed = False
+        self._history_api_truncated = False
+        self._history_api_capped = False
 
     def is_posts_fetch_truncated(self) -> bool:
         """True if the currently cached saved-posts source only got a partial
@@ -247,6 +269,21 @@ class SubstackSavedPostsClient:
         """Notes counterpart of is_posts_fetch_truncated(); see its docstring."""
         if getattr(self, "_notes_api_cache", None) is not None:
             return getattr(self, "_notes_api_truncated", False)
+        return False
+
+    def is_history_fetch_truncated(self) -> bool:
+        """Reading-history counterpart of is_posts_fetch_truncated(). Also true
+        when the fetch stopped at its ``max_posts`` cap with pages remaining
+        (see is_history_fetch_capped())."""
+        if getattr(self, "_history_api_cache", None) is not None:
+            return getattr(self, "_history_api_truncated", False)
+        return False
+
+    def is_history_fetch_capped(self) -> bool:
+        """True if the history fetch stopped at its ``max_posts`` cap while
+        Substack still reported more pages, rather than because of a failure."""
+        if getattr(self, "_history_api_cache", None) is not None:
+            return getattr(self, "_history_api_capped", False)
         return False
 
     def _ensure_authenticated(self) -> None:
@@ -445,9 +482,7 @@ class SubstackSavedPostsClient:
             if not posts:
                 break
 
-            pubs_by_id = {
-                pub.get("id"): pub for pub in (data.get("publications") or [])
-            }
+            _enrich_reader_posts(data)
             before_len = len(all_posts)
             page_min_saved: str | None = None
 
@@ -455,14 +490,6 @@ class SubstackSavedPostsClient:
                 saved_at = post.get("saved_at")
                 if saved_at and (page_min_saved is None or saved_at < page_min_saved):
                     page_min_saved = saved_at
-
-                # Attach publication object and author so parse_remote_post can read them.
-                pub = pubs_by_id.get(post.get("publication_id"))
-                if pub:
-                    post["publication"] = pub
-                bylines = post.get("publishedBylines") or []
-                if bylines and isinstance(bylines[0], dict) and bylines[0].get("name"):
-                    post.setdefault("author_name", bylines[0]["name"])
 
                 clean = canonicalize_url(post.get("canonical_url") or "")
                 if clean and clean not in seen_urls:
@@ -602,6 +629,129 @@ class SubstackSavedPostsClient:
                     pass
 
         return _with_playwright(playwright_instance, _do_fetch)
+
+    def fetch_history_page(
+        self, limit: int = 50, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        """Fetch a page of the reading history (posts opened, saved or not)."""
+        return _run_playwright_sync(
+            self._fetch_history_page_impl, limit=limit, offset=offset
+        )
+
+    def _fetch_history_page_impl(
+        self, limit: int = 50, offset: int = 0, playwright_instance: Any = None
+    ) -> list[dict[str, Any]]:
+        self._ensure_authenticated()
+
+        if self._history_api_cache is not None:
+            return self._history_api_cache[offset : offset + limit]
+
+        def _do_fetch(p):
+            if self._history_api_cache is None and not self._history_api_failed:
+                api_context = p.request.new_context(storage_state=str(self.state_path))
+                try:
+                    self._history_api_cache = self._fetch_all_history_via_reader_api(
+                        api_context
+                    )
+                finally:
+                    try:
+                        api_context.dispose()
+                    except Exception:
+                        pass
+                if self._history_api_cache is None:
+                    self._history_api_failed = True
+
+            if self._history_api_cache is not None:
+                return self._history_api_cache[offset : offset + limit]
+
+            # No DOM fallback: history rows are only useful with their seen_at,
+            # which DOM cards don't expose.
+            raise SubstackClientError(
+                "Could not fetch reading history from Substack's reader API. Run "
+                "'substack-saved-mcp inspect-network --url https://substack.com/inbox' "
+                "and open the History tab so the endpoint can be re-diagnosed."
+            )
+
+        return _with_playwright(playwright_instance, _do_fetch)
+
+    def _fetch_all_history_via_reader_api(
+        self,
+        api_context: Any,
+        max_posts: int = 2000,
+        max_retries: int = 5,
+        sleep_func=time.sleep,
+    ) -> list[dict[str, Any]] | None:
+        """Fetch the reading history (inbox History tab) via
+        ``GET /api/v1/reader/posts?inboxType=seen``.
+
+        Same payload shape as the legacy saved list (``posts``/``publications``/
+        ``more``), but paginated by resubmitting the server's opaque ``cursor``
+        rather than an ``after=`` timestamp. Each post's view time is at
+        ``post.inboxItem.seen_at``; items are not strictly ordered by it.
+        Returns ``None`` if the first page fails; a partial list (with
+        ``_history_api_truncated`` set) if a later page fails.
+        """
+        from urllib.parse import quote
+
+        self._history_api_truncated = False
+        self._history_api_capped = False
+        all_posts: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
+        cursor: str | None = None
+
+        while len(all_posts) < max_posts:
+            url = "https://substack.com/api/v1/reader/posts?inboxType=seen&limit=20"
+            if cursor:
+                url += f"&cursor={quote(cursor)}"
+
+            res = self._reader_api_get(
+                api_context, url, max_retries=max_retries, sleep_func=sleep_func
+            )
+            if res.status in (401, 403) or "sign-in" in res.url:
+                raise AuthRequiredError(
+                    "Substack session has expired or is invalid. Please run 'substack-saved-mcp login'."
+                )
+            if not res.ok:
+                if all_posts:
+                    self._history_api_truncated = True
+                return all_posts if all_posts else None
+
+            try:
+                data = res.json()
+            except Exception as e:
+                logger.warning(f"JSON parsing error from reading-history API: {e}.")
+                if all_posts:
+                    self._history_api_truncated = True
+                return all_posts if all_posts else None
+
+            posts = data.get("posts") or []
+            if not posts:
+                break
+
+            _enrich_reader_posts(data)
+            before_len = len(all_posts)
+            for post in posts:
+                clean = canonicalize_url(post.get("canonical_url") or "")
+                if clean and clean not in seen_urls:
+                    seen_urls.add(clean)
+                    all_posts.append(post)
+
+            next_cursor = data.get("cursor")
+            if (
+                not data.get("more")
+                or not next_cursor
+                or next_cursor == cursor
+                or len(all_posts) == before_len
+            ):
+                break
+            cursor = next_cursor
+        else:
+            # Loop ended on the max_posts cap while Substack still had pages:
+            # older history wasn't fetched, so report it rather than stay silent.
+            self._history_api_truncated = True
+            self._history_api_capped = True
+
+        return all_posts
 
     def fetch_saved_notes_page(
         self, limit: int = 50, offset: int = 0

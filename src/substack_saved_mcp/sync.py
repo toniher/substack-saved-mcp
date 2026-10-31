@@ -280,6 +280,8 @@ def parse_remote_post(raw_data: dict[str, Any]) -> SavedPost:
     read_progress = _float_or_none(post_obj.get("read_progress"))
     max_read_progress = _float_or_none(post_obj.get("max_read_progress"))
     is_viewed = 1 if post_obj.get("is_viewed") else 0
+    # Last view time, exposed by the reading-history (inboxType=seen) payload.
+    seen_at = (post_obj.get("inboxItem") or {}).get("seen_at")
 
     return SavedPost(
         substack_post_id=substack_id,
@@ -301,6 +303,7 @@ def parse_remote_post(raw_data: dict[str, Any]) -> SavedPost:
         read_progress=read_progress,
         max_read_progress=max_read_progress,
         is_viewed=is_viewed,
+        seen_at=seen_at,
     )
 
 
@@ -467,6 +470,117 @@ def sync_saved_posts(
             total_upserted,
             error_message=msg,
         )
+
+
+def sync_reading_history(
+    force: bool = False,
+    db_path: Path | None = None,
+    client: SubstackSavedPostsClient | None = None,
+) -> SyncRun:
+    """Sync the reading history (posts opened on Substack, saved or not) into
+    the posts table, filling ``seen_at`` and reading progress.
+
+    History never saves or unsaves anything: an existing row keeps its
+    ``is_saved``/``unsaved_at`` (the saved-posts sync and its reconciliation own
+    those), and a new row takes ``is_saved`` from the payload. Never reconciles.
+    Items aren't strictly ordered by ``seen_at``, so the incremental early stop
+    is a heuristic; ``force`` walks the whole history.
+    """
+    init_db(db_path)
+    sync_mode = "full" if force else "incremental"
+    started_at = datetime.now(UTC).isoformat()
+    sync_id = start_sync_run(sync_mode=sync_mode, entity="history", db_path=db_path)
+
+    active_client = client or SubstackSavedPostsClient()
+    active_client.reset_cache()
+    total_fetched = 0
+    total_upserted = 0
+    consecutive_matches = 0
+    page_size = 50
+    offset = 0
+    status = "failed"
+    error_message: str | None = None
+
+    try:
+        while True:
+            remote_items = active_client.fetch_history_page(
+                limit=page_size, offset=offset
+            )
+            if not remote_items:
+                break
+            total_fetched += len(remote_items)
+
+            for item in remote_items:
+                parsed = parse_remote_post(item)
+                if not parsed.url:
+                    continue
+                existing = get_post(parsed.url, db_path=db_path)
+                if existing:
+                    if (
+                        not force
+                        and parsed.seen_at
+                        and existing.seen_at == parsed.seen_at
+                    ):
+                        consecutive_matches += 1
+                        if consecutive_matches >= MAX_CONSECUTIVE_MATCHES:
+                            break
+                    else:
+                        consecutive_matches = 0
+                    parsed.is_saved = existing.is_saved
+                    parsed.unsaved_at = existing.unsaved_at
+                else:
+                    consecutive_matches = 0
+                    post_obj = item.get("post") or item
+                    parsed.is_saved = 1 if post_obj.get("is_saved") else 0
+
+                upsert_post(parsed, db_path=db_path)
+                total_upserted += 1
+
+            if not force and consecutive_matches >= MAX_CONSECUTIVE_MATCHES:
+                break
+            if len(remote_items) < page_size:
+                break
+            offset += page_size
+
+        # An incremental run that stopped early never needed the unfetched
+        # remainder, so a truncated/capped fetch only matters if we reached its end.
+        stopped_early = not force and consecutive_matches >= MAX_CONSECUTIVE_MATCHES
+        truncated = not stopped_early and active_client.is_history_fetch_truncated()
+        status = "partial" if truncated else "success"
+        if truncated and active_client.is_history_fetch_capped():
+            error_message = (
+                f"Reading history has more than the {total_fetched} most recent "
+                "viewed posts this sync fetches; older history was not synced."
+            )
+        elif truncated:
+            error_message = (
+                "History fetch was truncated by a persistent failure "
+                "mid-pagination; some viewed posts may be missing."
+            )
+    except AuthRequiredError as e:
+        status, error_message = "auth_required", str(e)
+    except Exception as e:
+        logger.exception(f"History sync failed: {e}")
+        status, error_message = "failed", str(e)
+
+    finish_sync_run(
+        sync_id=sync_id,
+        status=status,
+        fetched_count=total_fetched,
+        upserted_count=total_upserted,
+        error_message=error_message,
+        db_path=db_path,
+    )
+    return _build_sync_run(
+        sync_id,
+        status,
+        sync_mode,
+        "history",
+        started_at,
+        total_fetched,
+        total_upserted,
+        error_message=error_message,
+    )
 
 
 def parse_remote_note(raw_data: dict[str, Any]) -> SavedNote | None:

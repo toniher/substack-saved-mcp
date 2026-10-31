@@ -28,6 +28,7 @@ _POST_SORT_COLUMNS = {
     "saved_at": "saved_at",
     "published_at": "published_at",
     "read_progress": "read_progress",
+    "seen_at": "seen_at",
     "minutes_remaining": (
         "COALESCE(word_count, 0) * (1 - COALESCE(max_read_progress, 0))"
     ),
@@ -159,6 +160,8 @@ def init_db(db_path: Path | None = None) -> None:
                 conn.execute(
                     "ALTER TABLE posts ADD COLUMN is_viewed INTEGER NOT NULL DEFAULT 0"
                 )
+            if "seen_at" not in existing_cols:
+                conn.execute("ALTER TABLE posts ADD COLUMN seen_at TEXT")
 
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS posts (
@@ -183,6 +186,7 @@ def init_db(db_path: Path | None = None) -> None:
                 read_progress REAL,
                 max_read_progress REAL,
                 is_viewed INTEGER NOT NULL DEFAULT 0,
+                seen_at TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -194,6 +198,7 @@ def init_db(db_path: Path | None = None) -> None:
             CREATE INDEX IF NOT EXISTS idx_posts_publication ON posts(publication_name);
             CREATE INDEX IF NOT EXISTS idx_posts_audience ON posts(audience);
             CREATE INDEX IF NOT EXISTS idx_posts_max_read_progress ON posts(max_read_progress);
+            CREATE INDEX IF NOT EXISTS idx_posts_seen_at ON posts(seen_at DESC);
 
             CREATE TABLE IF NOT EXISTS sync_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -391,6 +396,7 @@ def upsert_post(post: SavedPost, db_path: Path | None = None) -> SavedPost:
             if post.is_viewed
             else (existing["is_viewed"] if existing else 0)
         )
+        seen_at = post.seen_at or (existing["seen_at"] if existing else None)
 
         if existing:
             cursor.execute(
@@ -401,7 +407,7 @@ def upsert_post(post: SavedPost, db_path: Path | None = None) -> SavedPost:
                     unsaved_at = ?, is_saved = ?, excerpt = ?, content_text = ?,
                     image_url = ?, audience = ?, is_paywalled = ?, reading_time_minutes = ?,
                     word_count = ?, read_progress = ?, max_read_progress = ?, is_viewed = ?,
-                    updated_at = ?
+                    seen_at = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -425,6 +431,7 @@ def upsert_post(post: SavedPost, db_path: Path | None = None) -> SavedPost:
                     read_progress,
                     max_read_progress,
                     is_viewed,
+                    seen_at,
                     now_iso,
                     existing["id"],
                 ),
@@ -437,9 +444,9 @@ def upsert_post(post: SavedPost, db_path: Path | None = None) -> SavedPost:
                     substack_post_id, url, title, publication_name, publication_url,
                     author_name, published_at, saved_at, unsaved_at, is_saved,
                     excerpt, content_text, image_url, audience, is_paywalled, reading_time_minutes,
-                    word_count, read_progress, max_read_progress, is_viewed,
+                    word_count, read_progress, max_read_progress, is_viewed, seen_at,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     substack_post_id,
@@ -462,6 +469,7 @@ def upsert_post(post: SavedPost, db_path: Path | None = None) -> SavedPost:
                     read_progress,
                     max_read_progress,
                     is_viewed,
+                    seen_at,
                     created_at,
                     now_iso,
                 ),
@@ -543,15 +551,22 @@ def list_posts(
     read_state: str | None = None,
     sort_by: str = "saved_at",
     is_saved_only: bool = True,
+    seen_only: bool = False,
     db_path: Path | None = None,
 ) -> list[PostSummary]:
-    """List posts with pagination, publication/audience/read_state filters, and sorting."""
+    """List posts with pagination, publication/audience/read_state filters, and sorting.
+
+    ``seen_only`` restricts to posts in the reading history (``seen_at`` set);
+    combine with ``is_saved_only=False`` to include browsed-but-unsaved posts.
+    """
     order_col = _POST_SORT_COLUMNS.get(sort_by, "saved_at")
     where_clauses = []
     params: list[str | int | float] = []
 
     if is_saved_only:
         where_clauses.append("is_saved = 1")
+    if seen_only:
+        where_clauses.append("seen_at IS NOT NULL")
     if publication:
         where_clauses.append("LOWER(publication_name) LIKE LOWER(?)")
         params.append(f"%{publication}%")
@@ -567,7 +582,7 @@ def list_posts(
     sql = f"""
         SELECT id, substack_post_id, url, title, publication_name, author_name,
                published_at, saved_at, is_saved, excerpt, image_url, audience, is_paywalled,
-               reading_time_minutes, word_count, read_progress, max_read_progress, is_viewed
+               reading_time_minutes, word_count, read_progress, max_read_progress, is_viewed, seen_at
         FROM posts
         {where_sql}
         ORDER BY {order_col} DESC NULLS LAST
@@ -591,6 +606,7 @@ def _post_search_filters(
     is_saved_only: bool,
     read_state: str | None = None,
     column_prefix: str = "",
+    seen_only: bool = False,
 ) -> tuple[list[str], list[str | int | float]]:
     """Build shared WHERE clauses/params for search_posts, used by both the FTS
     branch and the LIKE fallback so a malformed FTS query never silently drops
@@ -600,6 +616,8 @@ def _post_search_filters(
 
     if is_saved_only:
         where_clauses.append(f"{column_prefix}is_saved = 1")
+    if seen_only:
+        where_clauses.append(f"{column_prefix}seen_at IS NOT NULL")
     if publication:
         where_clauses.append(f"LOWER({column_prefix}publication_name) LIKE LOWER(?)")
         params.append(f"%{publication}%")
@@ -637,6 +655,7 @@ def search_posts(
     read_state: str | None = None,
     limit: int = 20,
     is_saved_only: bool = True,
+    seen_only: bool = False,
     db_path: Path | None = None,
 ) -> list[PostSummary]:
     """Full-text search over posts using FTS5 BM25 relevance ranking and metadata filters."""
@@ -650,6 +669,7 @@ def search_posts(
         is_saved_only,
         read_state,
         column_prefix="p.",
+        seen_only=seen_only,
     )
     where_clauses = ["posts_fts MATCH ?", *filter_clauses]
     params: list[str | int | float] = [query, *filter_params]
@@ -657,7 +677,7 @@ def search_posts(
     sql = f"""
         SELECT p.id, p.substack_post_id, p.url, p.title, p.publication_name, p.author_name,
                p.published_at, p.saved_at, p.is_saved, p.excerpt, p.image_url, p.audience, p.is_paywalled,
-               p.reading_time_minutes, p.word_count, p.read_progress, p.max_read_progress, p.is_viewed
+               p.reading_time_minutes, p.word_count, p.read_progress, p.max_read_progress, p.is_viewed, p.seen_at
         FROM posts_fts fts
         JOIN posts p ON fts.rowid = p.id
         WHERE {" AND ".join(where_clauses)}
@@ -685,6 +705,7 @@ def search_posts(
                 saved_before,
                 is_saved_only,
                 read_state,
+                seen_only=seen_only,
             )
             fallback_where = [
                 "(title LIKE ? OR excerpt LIKE ? OR publication_name LIKE ? OR author_name LIKE ?)",
@@ -700,7 +721,7 @@ def search_posts(
             fallback_sql = f"""
                 SELECT id, substack_post_id, url, title, publication_name, author_name,
                        published_at, saved_at, is_saved, excerpt, image_url, audience, is_paywalled,
-                       reading_time_minutes, word_count, read_progress, max_read_progress, is_viewed
+                       reading_time_minutes, word_count, read_progress, max_read_progress, is_viewed, seen_at
                 FROM posts
                 WHERE {" AND ".join(fallback_where)}
                 ORDER BY saved_at DESC

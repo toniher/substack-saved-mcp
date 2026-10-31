@@ -4,10 +4,13 @@
 
 A local stdio Model Context Protocol (MCP) server and sync engine for the Substack **posts and notes** you have saved.
 
+> **Behavior change:** a plain `substack-saved-mcp sync` now syncs your **reading history** too: every post you opened on Substack, saved or not. Run `sync --no-history` to sync only saved posts and notes as before. Unsaved posts from your history stay out of default `list`/`search` results.
+
 ## Features
 
 - **Read & Search**: Full-text search (SQLite FTS5) over saved post titles, excerpts, authors, and publications. Filter by publication, audience tier (`everyone`, `only_paid`), reading progress, and date ranges (`published_at` or `saved_at`). Search covers a post's full body text only after you fetch it once with `get-content` or the `get_post_content` tool. A normal `sync` stores metadata and excerpts, so search matches posts you haven't opened on their title, excerpt, and metadata.
 - **Reading Progress**: Substack records how far you've read each saved post. Its mobile apps show this; the web UI doesn't. This tool stores it, so you can list the posts you haven't read or haven't finished, and sort by the minutes left. See [Which saved posts haven't I read?](#which-saved-posts-havent-i-read).
+- **Reading History**: `sync` also pulls Substack's inbox History tab: every post you opened, saved or not, with when you last viewed it (`seen_at`) and your reading progress. Browsed-but-unsaved posts are cached with `is_saved = 0`, so default `list`/`search` results stay saved-only; add `--history` (MCP: `history=True`) to browse or search what you've read.
 - **Saved Notes**: The tool syncs, searches, and caches Substack's short-form notes apart from posts. A note has an author and a body instead of a title or audience tier. Search covers note bodies, authors, and the titles of restacked posts. Notes skip the browser: sync, save, unsave, and content fetch are all plain authenticated API calls.
 - **Full Content for LLMs**: Fetch a saved post or note and get its content back as clean text, with headings, lists, and links kept readable. The tool caches the result for next time.
 - **Save & Unsave**: Bookmark posts and notes, or remove bookmarks. Posts use a headless browser session; notes use the API.
@@ -90,12 +93,15 @@ substack-saved-mcp init
 # 2. Authenticate with Substack (opens interactive browser window once)
 substack-saved-mcp login
 
-# 3. Sync saved posts AND notes into local cache (both entities by default)
+# 3. Sync saved posts, saved notes, AND reading history (all three by default;
+#    add --no-history to skip history)
 substack-saved-mcp sync
 
 # 3b. Or sync just one entity
 substack-saved-mcp sync --only posts
 substack-saved-mcp sync --only notes
+substack-saved-mcp sync --only history
+substack-saved-mcp sync --no-history   # saved posts and notes, skip history
 
 # 4. Search saved posts via CLI
 substack-saved-mcp search "artificial intelligence"
@@ -108,6 +114,10 @@ substack-saved-mcp search "artificial intelligence" --audience everyone
 # 4c. Find posts you haven't read or haven't finished
 substack-saved-mcp list --read-state unread
 substack-saved-mcp list --read-state unfinished --sort-by minutes_remaining
+
+# 4d. Browse or search your reading history (viewed posts, saved or not)
+substack-saved-mcp list --history
+substack-saved-mcp search "democracy" --history
 substack-saved-mcp search "artificial intelligence" --read-state unread
 
 # 5. Save or unsave a post
@@ -236,7 +246,7 @@ No. During normal MCP use you won't see a browser window.
 
 - **Read & Search Tools** (`search_saved_posts`, `list_saved_posts`, `get_saved_post`, `search_saved_notes`, `list_saved_notes`, `get_saved_note`, `list_publications`, `list_audiences`, `saved_posts_status`):  
   Query the local SQLite database offline. No browser.
-- **Post Sync & Write Tools** (`sync_saved_posts`, `save_post`, `unsave_post`, `get_post_content`):  
+- **Post Sync & Write Tools** (`sync_saved_posts`, `sync_reading_history`, `save_post`, `unsave_post`, `get_post_content`):  
   Run headless with the session stored in `storage_state.json`.
 - **Note Sync & Write Tools** (`sync_saved_notes`, `save_note`, `unsave_note`, `get_note_content`):  
   Make direct API requests with `storage_state.json`, with no browser page, headless or visible.

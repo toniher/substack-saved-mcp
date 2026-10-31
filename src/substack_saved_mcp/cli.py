@@ -55,6 +55,7 @@ from substack_saved_mcp.sync import (
     load_note_content,
     load_post_content,
 )
+from substack_saved_mcp.sync import sync_reading_history as run_sync_history
 from substack_saved_mcp.sync import sync_saved_notes as run_sync_notes
 from substack_saved_mcp.sync import sync_saved_posts as run_sync
 
@@ -88,66 +89,74 @@ def login() -> None:
         sys.exit(1)
 
 
+def _report_sync(label: str, result) -> bool:
+    """Print a sync result; return True if it ran (success or partial)."""
+    if result.status in ("success", "partial"):
+        msg = f"Sync complete! Fetched {result.fetched_count} {label}, upserted {result.upserted_count} {label}."
+        if result.reconciled_count:
+            msg += f" Unsaved {result.reconciled_count} {label} no longer on Substack's saved list."
+        click.secho(msg, fg="green" if result.status == "success" else "yellow")
+        if result.status == "partial":
+            click.secho(f"Warning: {result.error_message}", fg="yellow")
+        return True
+    if result.status == "auth_required":
+        click.secho(f"Authentication required: {result.error_message}", fg="yellow")
+    else:
+        click.secho(f"Sync failed: {result.error_message}", fg="red")
+    return False
+
+
 @cli.command()
 @click.option(
     "--force", is_flag=True, help="Force full resync instead of incremental stop."
 )
 @click.option(
     "--only",
-    type=click.Choice(["posts", "notes"]),
-    help="Sync only one entity instead of both.",
+    type=click.Choice(["posts", "notes", "history"]),
+    help="Sync only one entity instead of all.",
 )
-def sync(force: bool, only: str | None) -> None:
-    """Sync saved posts and notes from Substack account into local SQLite cache."""
-    posts_ok = only == "notes"
-    notes_ok = only == "posts"
+@click.option(
+    "--no-history",
+    is_flag=True,
+    help="Skip the reading-history sync (saved posts and notes only).",
+)
+def sync(force: bool, only: str | None, no_history: bool) -> None:
+    """Sync saved posts, saved notes, and reading history into the local cache.
 
-    if only in (None, "posts"):
-        click.echo("Starting Substack saved posts sync...")
-        result = run_sync(force=force)
-        if result.status in ("success", "partial"):
-            posts_ok = True
-            msg = f"Sync complete! Fetched {result.fetched_count} posts, upserted {result.upserted_count} posts."
-            if result.reconciled_count:
-                msg += f" Unsaved {result.reconciled_count} post(s) no longer on Substack's saved list."
-            click.secho(msg, fg="green" if result.status == "success" else "yellow")
-            if result.status == "partial":
-                click.secho(f"Warning: {result.error_message}", fg="yellow")
-        elif result.status == "auth_required":
-            click.secho(f"Authentication required: {result.error_message}", fg="yellow")
-        else:
-            click.secho(f"Sync failed: {result.error_message}", fg="red")
+    By default this includes the reading history: every post opened on
+    Substack, saved or not. Use --no-history to sync only saved posts and notes.
+    """
+    if only == "history" and no_history:
+        raise click.UsageError("--only history and --no-history are contradictory.")
+    steps = [
+        ("posts", "saved posts", "posts", run_sync),
+        ("notes", "saved notes", "notes", run_sync_notes),
+        ("history", "reading history", "viewed posts", run_sync_history),
+    ]
+    if only:
+        steps = [s for s in steps if s[0] == only]
+    if no_history:
+        steps = [s for s in steps if s[0] != "history"]
 
-    if only is None:
-        # Fetching the full saved-posts list can itself trigger rate limiting
-        # that would make the very next request (the notes fetch) 429 through
-        # all its retries too. Pause to let that limit cool down.
-        cooldown = (
-            15 if (posts_ok and getattr(result, "status", None) == "partial") else 5
+    if not only and not no_history:
+        click.secho(
+            "Note: sync now includes your reading history (all posts opened on "
+            "Substack, saved or not). Use --no-history to skip it.",
+            fg="blue",
         )
-        time.sleep(cooldown)
 
-    if only in (None, "notes"):
-        click.echo("Starting Substack saved notes sync...")
-        note_result = run_sync_notes(force=force)
-        if note_result.status in ("success", "partial"):
-            notes_ok = True
-            msg = f"Sync complete! Fetched {note_result.fetched_count} notes, upserted {note_result.upserted_count} notes."
-            if note_result.reconciled_count:
-                msg += f" Unsaved {note_result.reconciled_count} note(s) no longer on Substack's saved list."
-            click.secho(
-                msg, fg="green" if note_result.status == "success" else "yellow"
-            )
-            if note_result.status == "partial":
-                click.secho(f"Warning: {note_result.error_message}", fg="yellow")
-        elif note_result.status == "auth_required":
-            click.secho(
-                f"Authentication required: {note_result.error_message}", fg="yellow"
-            )
-        else:
-            click.secho(f"Sync failed: {note_result.error_message}", fg="red")
+    any_ok = False
+    previous = None
+    for _name, title, noun, run in steps:
+        if previous is not None:
+            # A full list fetch can itself trigger rate limiting that would make
+            # the next request 429 through all its retries too. Let it cool down.
+            time.sleep(15 if previous.status == "partial" else 5)
+        click.echo(f"Starting Substack {title} sync...")
+        previous = run(force=force)
+        any_ok = _report_sync(noun, previous) or any_ok
 
-    if not (posts_ok or notes_ok):
+    if not any_ok:
         sys.exit(1)
 
 
@@ -301,6 +310,11 @@ def unsave_note(url_or_id: str) -> None:
     type=click.Choice(["unread", "in_progress", "finished", "unfinished", "started"]),
     help="Filter by reading progress.",
 )
+@click.option(
+    "--history",
+    is_flag=True,
+    help="Search the reading history (viewed posts, saved or not) instead of saved posts.",
+)
 @click.option("--limit", default=10, help="Maximum search results.")
 def search(
     query: str,
@@ -311,9 +325,10 @@ def search(
     saved_after: str | None,
     saved_before: str | None,
     read_state: str | None,
+    history: bool,
     limit: int,
 ) -> None:
-    """Perform full-text search across cached saved posts."""
+    """Perform full-text search across cached saved posts (or reading history)."""
     init_db()
     results = db_search_posts(
         query=query,
@@ -325,9 +340,13 @@ def search(
         saved_before=saved_before,
         read_state=read_state,
         limit=limit,
+        is_saved_only=not history,
+        seen_only=history,
     )
     if not results:
-        click.echo(f"No saved posts matched query '{query}'.")
+        click.echo(
+            f"No {'viewed' if history else 'saved'} posts matched query '{query}'."
+        )
         return
 
     click.echo(f"Found {len(results)} matching post(s):\n")
@@ -337,6 +356,8 @@ def search(
         click.echo(
             f"   Published   : {p.published_at or 'N/A'} | Saved: {p.saved_at or 'N/A'}"
         )
+        if p.seen_at:
+            click.echo(f"   Seen        : {p.seen_at}")
         click.echo(f"   Audience    : {p.audience or 'N/A'}")
         if p.reading_time_minutes or p.word_count:
             click.echo(
@@ -375,9 +396,15 @@ def search(
 @click.option(
     "--sort-by",
     type=click.Choice(
-        ["saved_at", "published_at", "read_progress", "minutes_remaining"]
+        ["saved_at", "published_at", "read_progress", "minutes_remaining", "seen_at"]
     ),
-    default="saved_at",
+    default=None,
+    help="Sort key (default: saved_at, or seen_at with --history).",
+)
+@click.option(
+    "--history",
+    is_flag=True,
+    help="List the reading history (viewed posts, saved or not) instead of saved posts.",
 )
 def list_cmd(
     limit: int,
@@ -385,9 +412,10 @@ def list_cmd(
     publication: str | None,
     audience: str | None,
     read_state: str | None,
-    sort_by: str,
+    sort_by: str | None,
+    history: bool,
 ) -> None:
-    """List saved posts ordered by saved date or publication date."""
+    """List saved posts (or reading history with --history)."""
     init_db()
     posts = db_list_posts(
         limit=limit,
@@ -395,13 +423,16 @@ def list_cmd(
         publication=publication,
         audience=audience,
         read_state=read_state,
-        sort_by=sort_by,
+        sort_by=sort_by or ("seen_at" if history else "saved_at"),
+        is_saved_only=not history,
+        seen_only=history,
     )
     if not posts:
-        click.echo("No saved posts found.")
+        click.echo(f"No {'viewed' if history else 'saved'} posts found.")
         return
 
-    click.echo(f"Saved Posts ({len(posts)} displayed):\n")
+    heading = "Reading History" if history else "Saved Posts"
+    click.echo(f"{heading} ({len(posts)} displayed):\n")
     for idx, p in enumerate(posts, offset + 1):
         reading = (
             f" | {p.reading_time_minutes} min ({p.word_count} words)"
@@ -412,6 +443,8 @@ def list_cmd(
             progress_pct = round((p.max_read_progress or 0.0) * 100)
             status_word = "finished" if p.is_fully_read else "in progress"
             reading += f" | {progress_pct}% ({status_word})"
+        if history:
+            reading += f" | Seen: {p.seen_at}" + (" [saved]" if p.is_saved else "")
         click.secho(f"{idx}. {p.title}", fg="cyan")
         click.echo(
             f"   Pub: {p.publication_name} | Saved: {p.saved_at or 'N/A'} | Published: {p.published_at or 'N/A'} | Audience: {p.audience or 'N/A'}{reading}"
