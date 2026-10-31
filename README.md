@@ -4,7 +4,7 @@
 
 A local stdio Model Context Protocol (MCP) server and sync engine for the Substack **posts and notes** you have saved.
 
-> **Behavior change:** a plain `substack-saved-mcp sync` now syncs your **reading history** too: every post you opened on Substack, saved or not. Run `sync --no-history` to sync only saved posts and notes as before. Unsaved posts from your history stay out of default `list`/`search` results.
+> **Behavior change in 0.4.0:** a plain `substack-saved-mcp sync` now syncs your **reading history** too: every post you opened on Substack, saved or not. Run `sync --no-history` to sync only saved posts and notes as before. Unsaved posts from your history stay out of default `list`/`search` results.
 
 ## Features
 
