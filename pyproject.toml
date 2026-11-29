@@ -20,7 +20,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
-    "ruff==0.16.1",
+    "ruff==0.17.6",
 ]
 
 [project.scripts]
