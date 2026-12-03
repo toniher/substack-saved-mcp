@@ -232,3 +232,48 @@ def test_parse_remote_post_is_fully_read_boundary():
         }
     )
     assert not_finished.is_fully_read is False
+
+
+def test_parse_remote_post_normalizes_custom_domain_and_base_url():
+    with_base = parse_remote_post(
+        {
+            "post": {"id": 1, "canonical_url": "https://www.astralcodexten.com/p/a"},
+            "publication": {
+                "name": "Astral Codex Ten",
+                "subdomain": "astralcodexten",
+                "custom_domain": "www.astralcodexten.com",
+                "base_url": "https://www.astralcodexten.com",
+            },
+        }
+    )
+    assert with_base.publication_url == "https://www.astralcodexten.com"
+
+    bare_domain_no_subdomain = parse_remote_post(
+        {
+            "post": {"id": 2, "canonical_url": "https://example.org/p/b"},
+            "publication": {
+                "name": "Example",
+                "custom_domain": "example.org",
+            },
+        }
+    )
+    assert bare_domain_no_subdomain.publication_url == "https://example.org"
+
+
+def test_parse_remote_post_extracts_author_from_published_bylines():
+    """Unified /api/v1/reader/saved items carry publishedBylines instead of author_name."""
+    post = parse_remote_post(
+        {
+            "post": {
+                "id": 10,
+                "canonical_url": "https://multi.substack.com/p/guest-essay",
+                "publishedBylines": [{"name": "Guest Writer"}],
+            },
+            "publication": {
+                "name": "Multi Author Pub",
+                "subdomain": "multi",
+                "author_name": "Pub Owner",
+            },
+        }
+    )
+    assert post.author_name == "Guest Writer"

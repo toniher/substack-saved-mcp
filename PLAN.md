@@ -368,11 +368,8 @@ Two process notes worth keeping:
 - The first parity run was **invalidated by rate limiting** immediately after a large legacy
   fetch. `compare-saved-apis` now pauses and retries harder around the second fetch for
   exactly this reason. Expect this trap on any back-to-back full-library fetch.
-- `inspect-network` had been silently capturing **zero** response bodies — 0 of 108 records in
-  a full session — because `response.text()` inside a sync-API `page.on("response")` handler
-  raises every time and a guarded `except` wrote `null` without a word. The fix routes bodies
-  through `context.route()` + `route.fetch()` + `route.fulfill()`, and an unreadable body now
-  logs a visible warning. Silence in a discovery tool costs entire sessions.
+- `inspect-network` now captures response bodies via `context.on("response", ...)` (switched from `context.route()`/`route.fetch()` in commit `e5245d3` to avoid headful navigation deadlocks); an unreadable body logs a visible warning.
+- `fetch_post_content()` and `save_post()` try Substack's direct JSON API (`GET /api/v1/posts/by-id/{id}` and `GET https://{host}/api/v1/posts/{slug}`) via Playwright's `p.request` context first, keeping headless Chromium (`window._preloads` / `<script id="preloads-json">` + `_click_bookmark_toggle()`) as an automatic fallback.
 
 ### The silent-truncation bug (fixed)
 

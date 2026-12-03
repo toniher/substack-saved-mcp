@@ -13,7 +13,7 @@ A local stdio Model Context Protocol (MCP) server and sync engine for the Substa
 - **Reading History**: `sync` also pulls Substack's inbox History tab: every post you opened, saved or not, with when you last viewed it (`seen_at`) and your reading progress. Browsed-but-unsaved posts are cached with `is_saved = 0`, so default `list`/`search` results stay saved-only; add `--history` (MCP: `history=True`) to browse or search what you've read.
 - **Saved Notes**: The tool syncs, searches, and caches Substack's short-form notes apart from posts. A note has an author and a body instead of a title or audience tier. Search covers note bodies, authors, and the titles of restacked posts. Notes skip the browser: sync, save, unsave, and content fetch are all plain authenticated API calls.
 - **Full Content for LLMs**: Fetch a saved post or note and get its content back as clean text, with headings, lists, and links kept readable. The tool caches the result for next time.
-- **Save & Unsave**: Bookmark posts and notes, or remove bookmarks. Posts use a headless browser session; notes use the API.
+- **Save & Unsave**: Bookmark posts and notes, or remove bookmarks via Substack's API (with a headless browser fallback for posts when needed).
 - **Offline Queries**: Read and search tools query the local SQLite cache, with no network calls.
 - **Local Credentials**: Your Substack session stays on your machine, in a data directory only your user can read.
 - **MCP Tools and Resources** for both posts and notes over stdio.
