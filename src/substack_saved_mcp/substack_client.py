@@ -588,7 +588,7 @@ class SubstackSavedPostsClient:
         stop_at = (
             min(max_posts, target_count) if target_count is not None else max_posts
         )
-        pages_fetched = 0
+        pages_fetched = 1 if all_posts else 0
         exhausted = False
 
         while len(all_posts) < stop_at:
@@ -694,7 +694,7 @@ class SubstackSavedPostsClient:
         stop_at = (
             min(max_posts, target_count) if target_count is not None else max_posts
         )
-        pages_fetched = 0
+        pages_fetched = 1 if all_posts else 0
         exhausted = False
 
         while len(all_posts) < stop_at:
@@ -900,7 +900,7 @@ class SubstackSavedPostsClient:
         stop_at = (
             min(max_posts, target_count) if target_count is not None else max_posts
         )
-        pages_fetched = 0
+        pages_fetched = 1 if all_posts else 0
         exhausted = False
 
         while len(all_posts) < stop_at:
@@ -1073,7 +1073,7 @@ class SubstackSavedPostsClient:
         stop_at = (
             min(max_notes, target_count) if target_count is not None else max_notes
         )
-        pages_fetched = 0
+        pages_fetched = 1 if all_notes else 0
         exhausted = False
 
         while len(all_notes) < stop_at:
@@ -1386,6 +1386,8 @@ class SubstackSavedPostsClient:
                 if by_id and isinstance(by_id.get("post"), dict):
                     post_obj = by_id["post"]
                     pub_obj = by_id.get("publication") or pub_obj
+                else:
+                    return None
 
             if post_obj.get("id") or post_obj.get("body_html"):
                 return post_obj, pub_obj

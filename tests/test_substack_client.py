@@ -1158,3 +1158,92 @@ def test_unified_posts_paginator_paces_between_pages_and_records_truncation_reas
     assert slept == [0.25, 0.5]  # inter-page pause before page 2, then 1 retry backoff
     assert client._unified_api_truncated is True
     assert client.get_truncation_reason() == "HTTP 429 after 1 posts"
+
+
+def test_fetch_post_content_falls_back_to_browser_when_paid_by_id_upgrade_fails(
+    tmp_path: Path,
+):
+    """If a paid custom-domain slug returns a teaser and the authenticated by-id
+    upgrade fails, do not return the teaser — fall back to Chromium instead."""
+    client = _client(tmp_path)
+    slug_url = "https://custom.example.com/api/v1/posts/paid-post"
+    api_ctx = _MockPostApiContext(
+        {
+            slug_url: MockNoteApiResponse(
+                json_data={
+                    "id": 999,
+                    "title": "Paid Post",
+                    "audience": "only_paid",
+                    "body_html": "<p>Teaser only</p>",
+                }
+            ),
+            # by-id 404s by default in _MockPostApiContext
+        }
+    )
+    preloads = {
+        "post": {
+            "title": "Paid Post",
+            "audience": "only_paid",
+            "body_html": "<p>Full body from Chromium</p>",
+        }
+    }
+    pw = _MockPlaywrightApiFirst(
+        api_ctx,
+        chromium=MockChromium(MockPageForImpl(MockButton(present=False), preloads)),
+    )
+
+    result = client._fetch_post_content_impl(
+        url="https://custom.example.com/p/paid-post",
+        playwright_instance=pw,
+    )
+
+    assert result["body_html"] == "<p>Full body from Chromium</p>"
+
+
+def test_lazy_resumption_preserves_inter_page_delay(tmp_path: Path):
+    """Resuming a lazy cursor fetch with items already buffered must still pace
+    before requesting the next remote page."""
+    client = _client(tmp_path)
+    page1_url = "https://substack.com/api/v1/reader/saved?filter=posts"
+    api_ctx = _MockPostApiContext(
+        {
+            page1_url: MockNoteApiResponse(
+                json_data={
+                    "items": [
+                        {
+                            "post": {
+                                "id": 1,
+                                "canonical_url": "https://a.substack.com/p/1",
+                            }
+                        }
+                    ],
+                    "nextCursor": "cur-2",
+                }
+            ),
+            f"{page1_url}&cursor=cur-2": MockNoteApiResponse(
+                json_data={
+                    "items": [
+                        {
+                            "post": {
+                                "id": 2,
+                                "canonical_url": "https://a.substack.com/p/2",
+                            }
+                        }
+                    ],
+                    "nextCursor": None,
+                }
+            ),
+        }
+    )
+    state = {"items": [], "seen": set(), "cursor": None, "done": False}
+    slept: list[float] = []
+
+    client._fetch_all_saved_posts_via_unified_api(
+        api_ctx, target_count=1, state=state, sleep_func=slept.append, page_delay=0.25
+    )
+    assert slept == []  # no delay before the very first page
+
+    client._fetch_all_saved_posts_via_unified_api(
+        api_ctx, target_count=2, state=state, sleep_func=slept.append, page_delay=0.25
+    )
+    assert slept == [0.25]  # resumed batch paces before its first remote request
