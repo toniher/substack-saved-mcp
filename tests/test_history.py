@@ -306,7 +306,7 @@ def test_cli_sync_runs_history_and_list_history(tmp_path: Path, monkeypatch):
     assert "Post 1" not in CliRunner().invoke(cli, ["list"]).output
 
 
-def test_cli_sync_no_history_skips_history(tmp_path: Path, monkeypatch):
+def test_cli_sync_history_is_opt_in(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("SUBSTACK_SAVED_DB_PATH", str(tmp_path / "cli.sqlite"))
     import substack_saved_mcp.cli as cli_mod
     from substack_saved_mcp.models import SyncRun
@@ -325,15 +325,30 @@ def test_cli_sync_no_history_skips_history(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(cli_mod, "run_sync_history", fake("history"))
     monkeypatch.setattr(cli_mod.time, "sleep", lambda _s: None)
 
+    result = CliRunner().invoke(cli, ["sync"])
+    assert result.exit_code == 0, result.output
+    assert calls == ["posts", "notes"]
+
+    calls.clear()
     result = CliRunner().invoke(cli, ["sync", "--no-history"])
     assert result.exit_code == 0, result.output
     assert calls == ["posts", "notes"]
-    assert "includes your reading history" not in result.output
 
     calls.clear()
-    result = CliRunner().invoke(cli, ["sync"])
+    result = CliRunner().invoke(cli, ["sync", "--all"])
+    assert result.exit_code == 0, result.output
     assert calls == ["posts", "notes", "history"]
-    assert "includes your reading history" in result.output
 
-    result = CliRunner().invoke(cli, ["sync", "--only", "history", "--no-history"])
-    assert result.exit_code != 0 and "contradictory" in result.output
+    calls.clear()
+    result = CliRunner().invoke(cli, ["sync", "--history"])
+    assert result.exit_code == 0, result.output
+    assert calls == ["posts", "notes", "history"]
+
+    for bad_args in (
+        ["sync", "--all", "--only", "posts"],
+        ["sync", "--all", "--no-history"],
+        ["sync", "--only", "history", "--no-history"],
+        ["sync", "--only", "posts", "--history"],
+    ):
+        result = CliRunner().invoke(cli, bad_args)
+        assert result.exit_code != 0 and "contradictory" in result.output

@@ -113,21 +113,40 @@ def _report_sync(label: str, result) -> bool:
 @click.option(
     "--only",
     type=click.Choice(["posts", "notes", "history"]),
-    help="Sync only one entity instead of all.",
+    help="Sync only one entity instead of saved posts and notes.",
 )
 @click.option(
-    "--no-history",
+    "--all",
+    "sync_all",
     is_flag=True,
-    help="Skip the reading-history sync (saved posts and notes only).",
+    help="Sync saved posts, saved notes, and reading history.",
 )
-def sync(force: bool, only: str | None, no_history: bool) -> None:
-    """Sync saved posts, saved notes, and reading history into the local cache.
+@click.option(
+    "--history/--no-history",
+    "include_history",
+    default=None,
+    help="Include reading history (skipped by default).",
+)
+def sync(
+    force: bool,
+    only: str | None,
+    sync_all: bool,
+    include_history: bool | None,
+) -> None:
+    """Sync saved posts and saved notes into the local cache.
 
-    By default this includes the reading history: every post opened on
-    Substack, saved or not. Use --no-history to sync only saved posts and notes.
+    Reading history (posts opened on Substack, saved or not) is skipped by
+    default. Pass --all (or --history) to include it, or --only history to sync
+    reading history alone.
     """
-    if only == "history" and no_history:
+    if sync_all and only:
+        raise click.UsageError("--all and --only are contradictory.")
+    if sync_all and include_history is False:
+        raise click.UsageError("--all and --no-history are contradictory.")
+    if only == "history" and include_history is False:
         raise click.UsageError("--only history and --no-history are contradictory.")
+    if only in ("posts", "notes") and include_history is True:
+        raise click.UsageError(f"--only {only} and --history are contradictory.")
     steps = [
         ("posts", "saved posts", "posts", run_sync),
         ("notes", "saved notes", "notes", run_sync_notes),
@@ -135,15 +154,8 @@ def sync(force: bool, only: str | None, no_history: bool) -> None:
     ]
     if only:
         steps = [s for s in steps if s[0] == only]
-    if no_history:
+    elif not (sync_all or include_history):
         steps = [s for s in steps if s[0] != "history"]
-
-    if not only and not no_history:
-        click.secho(
-            "Note: sync now includes your reading history (all posts opened on "
-            "Substack, saved or not). Use --no-history to skip it.",
-            fg="blue",
-        )
 
     any_ok = False
     previous = None
