@@ -870,3 +870,380 @@ def test_cached_notes_pages_do_not_start_playwright(tmp_path: Path, monkeypatch)
     client = _client(tmp_path)
     client._notes_api_cache = [{"n": i} for i in range(3)]
     assert client._fetch_saved_notes_page_impl(limit=2, offset=2) == [{"n": 2}]
+
+
+class _FailChromium:
+    """Fails the test if browser launch is attempted on an API-first path."""
+
+    def launch(self, **kwargs):
+        raise AssertionError("Chromium should not launch when direct API succeeds")
+
+
+class _MockPostApiContext:
+    def __init__(self, get_responses: dict[str, MockNoteApiResponse], post_ok=True):
+        self._get_responses = get_responses
+        self._post_ok = post_ok
+        self.get_urls: list[str] = []
+        self.post_calls: list[tuple[str, object]] = []
+        self.disposed = False
+
+    def get(self, url):
+        self.get_urls.append(url)
+        return self._get_responses.get(url, MockNoteApiResponse(ok=False, status=404))
+
+    def post(self, url, data=None):
+        self.post_calls.append((url, data))
+        return MockNoteApiResponse(ok=self._post_ok)
+
+    def dispose(self):
+        self.disposed = True
+
+
+class _MockPlaywrightApiFirst:
+    def __init__(self, api_context, chromium=None):
+        self.request = MockNoteRequest(api_context)
+        self.chromium = chromium or _FailChromium()
+
+
+def test_fetch_post_content_uses_by_id_api_without_browser(tmp_path: Path):
+    client = _client(tmp_path)
+    by_id_url = "https://substack.com/api/v1/posts/by-id/224336948"
+    api_ctx = _MockPostApiContext(
+        {
+            by_id_url: MockNoteApiResponse(
+                json_data={
+                    "post": {
+                        "id": 224336948,
+                        "title": "API Post",
+                        "audience": "only_paid",
+                        "body_html": "<p>Full paid body</p>",
+                    }
+                }
+            )
+        }
+    )
+    pw = _MockPlaywrightApiFirst(api_ctx)
+
+    result = client._fetch_post_content_impl(
+        url="https://custom.example.com/p/paid-post",
+        post_id="224336948",
+        playwright_instance=pw,
+    )
+
+    assert result == {
+        "body_html": "<p>Full paid body</p>",
+        "title": "API Post",
+        "audience": "only_paid",
+    }
+    assert api_ctx.get_urls == [by_id_url]
+    assert api_ctx.disposed is True
+
+
+def test_fetch_post_content_upgrades_paid_custom_domain_slug_via_by_id(tmp_path: Path):
+    """A custom-domain /api/v1/posts/{slug} call can return an unauthenticated
+    teaser; when audience != 'everyone', follow up on substack.com/by-id."""
+    client = _client(tmp_path)
+    slug_url = "https://custom.example.com/api/v1/posts/paid-post"
+    by_id_url = "https://substack.com/api/v1/posts/by-id/999"
+    api_ctx = _MockPostApiContext(
+        {
+            slug_url: MockNoteApiResponse(
+                json_data={
+                    "id": 999,
+                    "title": "Paid Post",
+                    "audience": "only_paid",
+                    "body_html": "<p>Teaser only</p>",
+                }
+            ),
+            by_id_url: MockNoteApiResponse(
+                json_data={
+                    "post": {
+                        "id": 999,
+                        "title": "Paid Post",
+                        "audience": "only_paid",
+                        "body_html": "<p>Full subscriber body</p>",
+                    }
+                }
+            ),
+        }
+    )
+    pw = _MockPlaywrightApiFirst(api_ctx)
+
+    result = client._fetch_post_content_impl(
+        url="https://custom.example.com/p/paid-post",
+        playwright_instance=pw,
+    )
+
+    assert result["body_html"] == "<p>Full subscriber body</p>"
+    assert api_ctx.get_urls == [slug_url, by_id_url]
+
+
+def test_save_post_resolves_reader_home_url_via_api_without_browser(tmp_path: Path):
+    client = _client(tmp_path)
+    by_id_url = "https://substack.com/api/v1/posts/by-id/224336948"
+    api_ctx = _MockPostApiContext(
+        {
+            by_id_url: MockNoteApiResponse(
+                json_data={
+                    "post": {
+                        "id": 224336948,
+                        "title": "From Home Feed",
+                        "canonical_url": "https://www.astralcodexten.com/p/from-home-feed",
+                        "description": "Summary",
+                        "post_date": "2026-11-12T17:31:44.927Z",
+                        "audience": "everyone",
+                        "wordcount": 1000,
+                        "cover_image": "https://cdn.example.com/cover.png",
+                        "publishedBylines": [{"name": "Scott Alexander"}],
+                        "body_html": "<p>Not cached by save_post</p>",
+                    },
+                    "publication": {
+                        "name": "Astral Codex Ten",
+                        "custom_domain": "www.astralcodexten.com",
+                        "base_url": "https://www.astralcodexten.com",
+                    },
+                }
+            )
+        },
+        post_ok=True,
+    )
+    pw = _MockPlaywrightApiFirst(api_ctx)
+
+    post, confirmation = client._save_post_impl(
+        url="https://substack.com/home/post/p-224336948",
+        playwright_instance=pw,
+    )
+
+    assert confirmation == "confirmed"
+    assert post.substack_post_id == "224336948"
+    assert post.url == "https://www.astralcodexten.com/p/from-home-feed"
+    assert post.publication_name == "Astral Codex Ten"
+    assert post.publication_url == "https://www.astralcodexten.com"
+    assert post.author_name == "Scott Alexander"
+    assert post.word_count == 1000
+    assert post.reading_time_minutes == 5
+    assert post.content_text is None
+    assert api_ctx.post_calls == [
+        ("https://substack.com/api/v1/posts/saved", {"post_id": 224336948})
+    ]
+    assert api_ctx.disposed is True
+
+
+class _MockScriptLocator:
+    def __init__(self, text: str | None):
+        self._text = text
+
+    @property
+    def first(self):
+        return self
+
+    def count(self):
+        return 1 if self._text is not None else 0
+
+    def text_content(self):
+        return self._text
+
+
+class _MockPreloadsJsonPage(MockPageForImpl):
+    def __init__(self, script_json: str):
+        super().__init__(MockButton(present=False), preloads=None)
+        self._script_json = script_json
+
+    def locator(self, sel):
+        if "preloads-json" in sel:
+            return _MockScriptLocator(self._script_json)
+        return super().locator(sel)
+
+
+def test_fetch_post_content_falls_back_to_preloads_json_script_tag(tmp_path: Path):
+    import json
+
+    client = _client(tmp_path)
+    payload = json.dumps(
+        {
+            "feedData": {
+                "initialPost": {
+                    "post": {
+                        "title": "Preloads JSON Post",
+                        "audience": "everyone",
+                        "body_html": "<p>From script tag</p>",
+                    }
+                }
+            }
+        }
+    )
+    pw = MockPlaywrightForImpl(_MockPreloadsJsonPage(payload))
+
+    result = client._fetch_post_content_impl(
+        url="https://pub.substack.com/p/script-tag-post",
+        playwright_instance=pw,
+    )
+
+    assert result == {
+        "body_html": "<p>From script tag</p>",
+        "title": "Preloads JSON Post",
+        "audience": "everyone",
+    }
+
+
+def test_unified_posts_lazy_pagination_fetches_only_needed_pages(tmp_path: Path):
+    """Incremental sync requests limit=50, offset=0 and stops after 3 matches —
+    lazy pagination must not eagerly fetch later pages until requested."""
+    client = _client(tmp_path)
+    pages = {
+        "https://substack.com/api/v1/reader/saved?filter=posts": MockNoteApiResponse(
+            json_data={
+                "items": [
+                    {"post": {"id": 1, "canonical_url": "https://a.substack.com/p/1"}},
+                    {"post": {"id": 2, "canonical_url": "https://a.substack.com/p/2"}},
+                ],
+                "nextCursor": "cur-2",
+            }
+        ),
+        "https://substack.com/api/v1/reader/saved?filter=posts&cursor=cur-2": MockNoteApiResponse(
+            json_data={
+                "items": [
+                    {"post": {"id": 3, "canonical_url": "https://a.substack.com/p/3"}},
+                ],
+                "nextCursor": None,
+            }
+        ),
+    }
+    api_ctx = _MockPostApiContext(pages)
+    pw = _MockPlaywrightApiFirst(api_ctx)
+
+    page1 = client._fetch_saved_posts_page_impl(
+        limit=2, offset=0, playwright_instance=pw
+    )
+    assert [item["post"]["id"] for item in page1] == [1, 2]
+    assert len(api_ctx.get_urls) == 1  # page 2 was NOT fetched yet
+
+    page2 = client._fetch_saved_posts_page_impl(
+        limit=2, offset=2, playwright_instance=pw
+    )
+    assert [item["post"]["id"] for item in page2] == [3]
+    assert len(api_ctx.get_urls) == 2
+
+
+def test_unified_posts_paginator_paces_between_pages_and_records_truncation_reason(
+    tmp_path: Path,
+):
+    client = _client(tmp_path)
+    page1_url = "https://substack.com/api/v1/reader/saved?filter=posts"
+    api_ctx = _MockPostApiContext(
+        {
+            page1_url: MockNoteApiResponse(
+                json_data={
+                    "items": [
+                        {
+                            "post": {
+                                "id": 1,
+                                "canonical_url": "https://a.substack.com/p/1",
+                            }
+                        }
+                    ],
+                    "nextCursor": "cur-2",
+                }
+            ),
+            f"{page1_url}&cursor=cur-2": MockNoteApiResponse(ok=False, status=429),
+        }
+    )
+    slept: list[float] = []
+
+    posts = client._fetch_all_saved_posts_via_unified_api(
+        api_ctx, max_retries=1, sleep_func=slept.append, page_delay=0.25
+    )
+
+    assert [item["post"]["id"] for item in posts] == [1]
+    assert slept == [0.25, 0.5]  # inter-page pause before page 2, then 1 retry backoff
+    assert client._unified_api_truncated is True
+    assert client.get_truncation_reason() == "HTTP 429 after 1 posts"
+
+
+def test_fetch_post_content_falls_back_to_browser_when_paid_by_id_upgrade_fails(
+    tmp_path: Path,
+):
+    """If a paid custom-domain slug returns a teaser and the authenticated by-id
+    upgrade fails, do not return the teaser — fall back to Chromium instead."""
+    client = _client(tmp_path)
+    slug_url = "https://custom.example.com/api/v1/posts/paid-post"
+    api_ctx = _MockPostApiContext(
+        {
+            slug_url: MockNoteApiResponse(
+                json_data={
+                    "id": 999,
+                    "title": "Paid Post",
+                    "audience": "only_paid",
+                    "body_html": "<p>Teaser only</p>",
+                }
+            ),
+            # by-id 404s by default in _MockPostApiContext
+        }
+    )
+    preloads = {
+        "post": {
+            "title": "Paid Post",
+            "audience": "only_paid",
+            "body_html": "<p>Full body from Chromium</p>",
+        }
+    }
+    pw = _MockPlaywrightApiFirst(
+        api_ctx,
+        chromium=MockChromium(MockPageForImpl(MockButton(present=False), preloads)),
+    )
+
+    result = client._fetch_post_content_impl(
+        url="https://custom.example.com/p/paid-post",
+        playwright_instance=pw,
+    )
+
+    assert result["body_html"] == "<p>Full body from Chromium</p>"
+
+
+def test_lazy_resumption_preserves_inter_page_delay(tmp_path: Path):
+    """Resuming a lazy cursor fetch with items already buffered must still pace
+    before requesting the next remote page."""
+    client = _client(tmp_path)
+    page1_url = "https://substack.com/api/v1/reader/saved?filter=posts"
+    api_ctx = _MockPostApiContext(
+        {
+            page1_url: MockNoteApiResponse(
+                json_data={
+                    "items": [
+                        {
+                            "post": {
+                                "id": 1,
+                                "canonical_url": "https://a.substack.com/p/1",
+                            }
+                        }
+                    ],
+                    "nextCursor": "cur-2",
+                }
+            ),
+            f"{page1_url}&cursor=cur-2": MockNoteApiResponse(
+                json_data={
+                    "items": [
+                        {
+                            "post": {
+                                "id": 2,
+                                "canonical_url": "https://a.substack.com/p/2",
+                            }
+                        }
+                    ],
+                    "nextCursor": None,
+                }
+            ),
+        }
+    )
+    state = {"items": [], "seen": set(), "cursor": None, "done": False}
+    slept: list[float] = []
+
+    client._fetch_all_saved_posts_via_unified_api(
+        api_ctx, target_count=1, state=state, sleep_func=slept.append, page_delay=0.25
+    )
+    assert slept == []  # no delay before the very first page
+
+    client._fetch_all_saved_posts_via_unified_api(
+        api_ctx, target_count=2, state=state, sleep_func=slept.append, page_delay=0.25
+    )
+    assert slept == [0.25]  # resumed batch paces before its first remote request

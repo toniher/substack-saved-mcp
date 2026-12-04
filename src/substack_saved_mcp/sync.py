@@ -76,7 +76,11 @@ def load_post_content(
     """
     if post.content_text and not force_refetch:
         return post, _post_llm_text(post, post.content_text), True
-    body_html = make_client().fetch_post_content(post.url).get("body_html")
+    body_html = (
+        make_client()
+        .fetch_post_content(post.url, post_id=post.substack_post_id)
+        .get("body_html")
+    )
     if not body_html:
         raise ContentUnavailableError(
             "Could not find this post's full content on its page. Substack may "
@@ -227,15 +231,26 @@ def parse_remote_post(raw_data: dict[str, Any]) -> SavedPost:
 
     title = post_obj.get("title") or "Untitled Substack Post"
     pub_name = pub_obj.get("name") or "Substack"
-    pub_url = (
-        pub_obj.get("custom_domain")
-        or f"https://{pub_obj.get('subdomain')}.substack.com"
-        if pub_obj.get("subdomain")
-        else None
+    pub_url = pub_obj.get("base_url")
+    if not pub_url:
+        custom_domain = pub_obj.get("custom_domain")
+        if custom_domain:
+            pub_url = (
+                custom_domain
+                if custom_domain.startswith(("http://", "https://"))
+                else f"https://{custom_domain}"
+            )
+        elif pub_obj.get("subdomain"):
+            pub_url = f"https://{pub_obj['subdomain']}.substack.com"
+
+    bylines = post_obj.get("publishedBylines") or []
+    byline_author = (
+        bylines[0].get("name") if bylines and isinstance(bylines[0], dict) else None
     )
     author = (
         post_obj.get("author")
         or post_obj.get("author_name")
+        or byline_author
         or (pub_obj.get("author_name") if pub_obj else None)
     )
 
@@ -400,8 +415,14 @@ def sync_saved_posts(
                     )
 
         status = "partial" if fetch_truncated else "success"
+        reason = (
+            getattr(active_client, "get_truncation_reason", lambda: None)()
+            if fetch_truncated
+            else None
+        )
+        detail = f" ({reason})" if reason else ""
         error_message = (
-            "Fetch was truncated by a persistent failure mid-pagination "
+            f"Fetch was truncated by a persistent failure mid-pagination{detail} "
             "(e.g. a 429 that survived every retry); some saved posts may be "
             "missing from this sync, and reconciliation was skipped if this "
             "was a --force sync."
@@ -553,9 +574,11 @@ def sync_reading_history(
                 "viewed posts this sync fetches; older history was not synced."
             )
         elif truncated:
+            reason = getattr(active_client, "get_truncation_reason", lambda: None)()
+            detail = f" ({reason})" if reason else ""
             error_message = (
-                "History fetch was truncated by a persistent failure "
-                "mid-pagination; some viewed posts may be missing."
+                f"History fetch was truncated by a persistent failure "
+                f"mid-pagination{detail}; some viewed posts may be missing."
             )
     except AuthRequiredError as e:
         status, error_message = "auth_required", str(e)
@@ -765,8 +788,14 @@ def sync_saved_notes(
                     )
 
         status = "partial" if fetch_truncated else "success"
+        reason = (
+            getattr(active_client, "get_truncation_reason", lambda: None)()
+            if fetch_truncated
+            else None
+        )
+        detail = f" ({reason})" if reason else ""
         error_message = (
-            "Fetch was truncated by a persistent failure mid-pagination "
+            f"Fetch was truncated by a persistent failure mid-pagination{detail} "
             "(e.g. a 429 that survived every retry); some saved notes may be "
             "missing from this sync, and reconciliation was skipped if this "
             "was a --force sync."

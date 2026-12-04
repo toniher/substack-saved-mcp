@@ -25,6 +25,11 @@ logger = logging.getLogger(__name__)
 # https://substack.com/@handle/note/c-300984381 -> "300984381"
 _NOTE_URL_ID_PATTERN = re.compile(r"/note/c-(\d+)")
 
+# Matches Substack reader/app post URLs that embed the numeric post id directly:
+# https://substack.com/home/post/p-224336948 or .../inbox/post/224336948
+_POST_URL_ID_PATTERN = re.compile(r"(?:/post/p-|/inbox/post/)(\d+)")
+_POST_SLUG_PATTERN = re.compile(r"^/p/([^/?#]+)$")
+
 # Anti-bot evasion for the two headful browser flows (login, inspect-network):
 # a real Chrome UA/viewport plus disabling the automation-controlled flag.
 STEALTH_LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled"]
@@ -32,7 +37,7 @@ STEALTH_CONTEXT_KWARGS: dict[str, Any] = {
     "user_agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
+        "Chrome/142.0.0.0 Safari/537.36"
     ),
     "viewport": {"width": 1280, "height": 800},
 }
@@ -41,6 +46,72 @@ STEALTH_CONTEXT_KWARGS: dict[str, Any] = {
 def _extract_note_id(url: str) -> str | None:
     match = _NOTE_URL_ID_PATTERN.search(url)
     return match.group(1) if match else None
+
+
+def _extract_post_id(url: str) -> str | None:
+    match = _POST_URL_ID_PATTERN.search(urlparse(url).path)
+    return match.group(1) if match else None
+
+
+def _extract_post_slug(url: str) -> tuple[str, str] | None:
+    parsed = urlparse(url)
+    match = _POST_SLUG_PATTERN.match(parsed.path.rstrip("/"))
+    if parsed.netloc and match:
+        return parsed.netloc, match.group(1)
+    return None
+
+
+def _dispose_api_context(api_context: Any) -> None:
+    dispose = getattr(api_context, "dispose", None)
+    if dispose is not None:
+        try:
+            dispose()
+        except Exception:
+            pass
+
+
+def _extract_page_preloads(page: Any) -> dict[str, Any] | None:
+    """Read Substack's server-rendered preload payload from a loaded page.
+
+    Tries ``window._preloads`` first, then falls back to the raw JSON inside
+    ``<script id="preloads-json" type="application/json">`` (Substack's
+    late-2026 page format).
+    """
+    try:
+        preloads = page.evaluate("() => window._preloads")
+        if isinstance(preloads, dict) and preloads:
+            return preloads
+    except Exception:
+        pass
+
+    try:
+        script = page.locator("script#preloads-json").first
+        if script.count() > 0:
+            raw = script.text_content()
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return parsed
+    except Exception:
+        pass
+
+    return None
+
+
+def _unpack_preloads(
+    preloads: dict[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Extract (post_obj, pub_obj) from either standard post-page or reader-shell preloads."""
+    data = preloads or {}
+    post_obj = (
+        data.get("post")
+        or ((data.get("feedData") or {}).get("initialPost") or {}).get("post")
+        or {}
+    )
+    pub_obj = (
+        data.get("pub") or data.get("publication") or post_obj.get("publication") or {}
+    )
+    return post_obj, pub_obj
 
 
 def _run_playwright_sync(func, *args, **kwargs):
@@ -203,6 +274,14 @@ def _perform_interactive_login_impl(browser_dir: Path | None = None) -> Path:
     return state_file
 
 
+# Default pagination resilience for Substack's undocumented reader APIs:
+# 8 retries with 30s-capped exponential backoff yields ~91.5s total window
+# (outlasting Substack's ~60s 429 cooldown); a small inter-page pause reduces
+# bursting on large full syncs.
+DEFAULT_MAX_RETRIES = 8
+DEFAULT_PAGE_DELAY = 0.25
+
+
 class SubstackSavedPostsClient:
     """Client for fetching and managing saved Substack posts via storage_state.json."""
 
@@ -212,16 +291,21 @@ class SubstackSavedPostsClient:
         self._api_cache: list[dict[str, Any]] | None = None
         self._api_failed: bool = False
         self._api_truncated: bool = False
+        self._api_cursor_state: dict[str, Any] | None = None
         self._unified_api_cache: list[dict[str, Any]] | None = None
         self._unified_api_failed: bool = False
         self._unified_api_truncated: bool = False
+        self._unified_cursor_state: dict[str, Any] | None = None
         self._notes_api_cache: list[dict[str, Any]] | None = None
         self._notes_api_failed: bool = False
         self._notes_api_truncated: bool = False
+        self._notes_cursor_state: dict[str, Any] | None = None
         self._history_api_cache: list[dict[str, Any]] | None = None
         self._history_api_failed: bool = False
         self._history_api_truncated: bool = False
         self._history_api_capped: bool = False
+        self._history_cursor_state: dict[str, Any] | None = None
+        self._last_truncation_reason: str | None = None
 
     def reset_cache(self) -> None:
         """Reset cached posts and notes extraction (reader API and DOM fallback).
@@ -235,16 +319,25 @@ class SubstackSavedPostsClient:
         self._api_cache = None
         self._api_failed = False
         self._api_truncated = False
+        self._api_cursor_state = None
         self._unified_api_cache = None
         self._unified_api_failed = False
         self._unified_api_truncated = False
+        self._unified_cursor_state = None
         self._notes_api_cache = None
         self._notes_api_failed = False
         self._notes_api_truncated = False
+        self._notes_cursor_state = None
         self._history_api_cache = None
         self._history_api_failed = False
         self._history_api_truncated = False
         self._history_api_capped = False
+        self._history_cursor_state = None
+        self._last_truncation_reason = None
+
+    def get_truncation_reason(self) -> str | None:
+        """Human-readable detail of the last mid-pagination failure, if any."""
+        return getattr(self, "_last_truncation_reason", None)
 
     def is_posts_fetch_truncated(self) -> bool:
         """True if the currently cached saved-posts source only got a partial
@@ -307,20 +400,20 @@ class SubstackSavedPostsClient:
     ) -> list[dict[str, Any]]:
         self._ensure_authenticated()
         source = get_saved_posts_source()
+        needed = offset + limit
 
         # Serve already-fetched pages without starting Playwright: a start/stop
         # cycle that does no work leaks a pending task on Playwright 1.62+, which
         # prints "Task was destroyed but it is pending!" once per page.
-        cached = next(
-            (
-                c
-                for c in (self._unified_api_cache, self._api_cache, self._dom_cache)
-                if c is not None
-            ),
-            None,
-        )
-        if cached is not None:
-            return cached[offset : offset + limit]
+        for cache, state in (
+            (self._unified_api_cache, self._unified_cursor_state),
+            (self._api_cache, self._api_cursor_state),
+            (self._dom_cache, None),
+        ):
+            if cache is not None:
+                if state is None or state["done"] or len(cache) >= needed:
+                    return cache[offset:needed]
+                break
 
         def _do_fetch(p):
             api_context_box: dict[str, Any] = {}
@@ -333,42 +426,77 @@ class SubstackSavedPostsClient:
                 return api_context_box["ctx"]
 
             # Try unified, then legacy, then DOM scraping (PLAN.md § Evidence has
-            # why unified goes first). Each source is fetched once, cached, and
-            # sliced by offset; SUBSTACK_SAVED_POSTS_SOURCE forces a single one.
+            # why unified goes first). Each API source fetches lazily only enough
+            # remote pages to satisfy offset + limit so incremental sync stops
+            # after 1-2 requests; SUBSTACK_SAVED_POSTS_SOURCE forces a single one.
             try:
                 if (
                     source in ("auto", "unified")
-                    and self._unified_api_cache is None
                     and not self._unified_api_failed
+                    and (
+                        self._unified_api_cache is None
+                        or (
+                            self._unified_cursor_state is not None
+                            and not self._unified_cursor_state["done"]
+                        )
+                    )
                 ):
+                    if self._unified_cursor_state is None:
+                        self._unified_cursor_state = {
+                            "items": [],
+                            "seen": set(),
+                            "cursor": None,
+                            "done": False,
+                        }
                     self._unified_api_cache = (
-                        self._fetch_all_saved_posts_via_unified_api(api_context())
+                        self._fetch_all_saved_posts_via_unified_api(
+                            api_context(),
+                            target_count=needed,
+                            state=self._unified_cursor_state,
+                        )
                     )
                     if self._unified_api_cache is None:
                         self._unified_api_failed = True
+                        self._unified_cursor_state = None
                         logger.warning(
                             "Unified reader API unavailable; trying next source."
                         )
 
                 if self._unified_api_cache is not None:
-                    return self._unified_api_cache[offset : offset + limit]
+                    return self._unified_api_cache[offset:needed]
 
                 if (
                     source in ("auto", "legacy")
-                    and self._api_cache is None
                     and not self._api_failed
+                    and (
+                        self._api_cache is None
+                        or (
+                            self._api_cursor_state is not None
+                            and not self._api_cursor_state["done"]
+                        )
+                    )
                 ):
+                    if self._api_cursor_state is None:
+                        self._api_cursor_state = {
+                            "items": [],
+                            "seen": set(),
+                            "cursor": "2999-01-01T00:00:00.000Z",
+                            "done": False,
+                        }
                     self._api_cache = self._fetch_all_saved_via_reader_api(
-                        api_context()
+                        api_context(),
+                        target_count=needed,
+                        state=self._api_cursor_state,
                     )
                     if self._api_cache is None:
                         self._api_failed = True
+                        self._api_cursor_state = None
                         logger.warning(
                             "Legacy reader inbox API unavailable; falling back to DOM extraction."
                         )
 
                 if self._api_cache is not None:
-                    return self._api_cache[offset : offset + limit]
+                    return self._api_cache[offset:needed]
 
                 # Fallback: headless DOM extraction on https://substack.com/saved
                 return self._fetch_via_dom(
@@ -377,10 +505,7 @@ class SubstackSavedPostsClient:
             finally:
                 ctx = api_context_box.get("ctx")
                 if ctx is not None:
-                    try:
-                        ctx.dispose()
-                    except Exception:
-                        pass
+                    _dispose_api_context(ctx)
 
         return _with_playwright(playwright_instance, _do_fetch)
 
@@ -403,7 +528,11 @@ class SubstackSavedPostsClient:
         return min(0.5 * (2**attempt), cap)
 
     def _reader_api_get(
-        self, api_context: Any, url: str, max_retries: int = 5, sleep_func=time.sleep
+        self,
+        api_context: Any,
+        url: str,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        sleep_func=time.sleep,
     ) -> Any:
         """GET a reader-API URL, retrying on 429/5xx with Retry-After-aware backoff.
 
@@ -429,29 +558,44 @@ class SubstackSavedPostsClient:
         api_context: Any,
         page_size: int = 20,
         max_posts: int = 2000,
-        max_retries: int = 5,
+        max_retries: int = DEFAULT_MAX_RETRIES,
         sleep_func=time.sleep,
+        page_delay: float = DEFAULT_PAGE_DELAY,
+        target_count: int | None = None,
+        state: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]] | None:
-        """Fetch the full saved list from the reader inbox API via cursor pagination.
+        """Fetch the saved list from the legacy reader inbox API via cursor pagination.
 
-        Returns a list of enriched post dicts (each carrying its real ``saved_at``,
-        ISO ``post_date``, and an attached ``publication`` object), or ``None`` if the
-        endpoint is unavailable so the caller can fall back to DOM extraction. Raises
-        ``AuthRequiredError`` when the session is expired. Transient 429/5xx responses
-        are retried with ``Retry-After``-aware backoff (see ``_reader_api_get``); a
-        429 that survives all retries is treated as "unavailable" (partial list or
-        DOM fallback) rather than as silent success.
+        When ``target_count`` and ``state`` are provided, fetches only enough pages
+        to reach ``target_count`` items and stores cursor progress in ``state`` so
+        subsequent pages can resume without re-fetching.
         """
         from urllib.parse import quote
 
-        self._api_truncated = False
-        all_posts: list[dict[str, Any]] = []
-        seen_urls = set()
-        # "after=X" returns posts saved before X (newest first); a far-future sentinel
-        # yields the first (most recently saved) page. Substack always sends this param.
-        cursor: str = "2999-01-01T00:00:00.000Z"
+        if state is None:
+            self._api_truncated = False
+            self._last_truncation_reason = None
+            all_posts: list[dict[str, Any]] = []
+            seen_urls: set[str] = set()
+            # "after=X" returns posts saved before X (newest first); a far-future sentinel
+            # yields the first (most recently saved) page. Substack always sends this param.
+            cursor: str = "2999-01-01T00:00:00.000Z"
+        else:
+            all_posts = state["items"]
+            seen_urls = state["seen"]
+            cursor = state["cursor"]
 
-        while len(all_posts) < max_posts:
+        stop_at = (
+            min(max_posts, target_count) if target_count is not None else max_posts
+        )
+        pages_fetched = 1 if all_posts else 0
+        exhausted = False
+
+        while len(all_posts) < stop_at:
+            if pages_fetched > 0 and page_delay > 0:
+                sleep_func(page_delay)
+            pages_fetched += 1
+
             url = f"https://substack.com/api/v1/reader/posts?inboxType=saved&limit={page_size}&after={quote(cursor)}"
 
             res = self._reader_api_get(
@@ -462,12 +606,13 @@ class SubstackSavedPostsClient:
                     "Substack session has expired or is invalid. Please run 'substack-saved-mcp login'."
                 )
             if not res.ok:
-                # Unavailable on the first page → signal fallback; mid-stream →
-                # keep what we have, but flag it as a partial/truncated list so
-                # the caller never treats it as the complete remote saved set
-                # (see is_posts_fetch_truncated()).
                 if all_posts:
                     self._api_truncated = True
+                    self._last_truncation_reason = (
+                        f"HTTP {res.status} after {len(all_posts)} posts"
+                    )
+                if state is not None:
+                    state["done"] = True
                 return all_posts if all_posts else None
 
             try:
@@ -476,10 +621,16 @@ class SubstackSavedPostsClient:
                 logger.warning(f"JSON parsing error from reader inbox API: {e}.")
                 if all_posts:
                     self._api_truncated = True
+                    self._last_truncation_reason = (
+                        f"JSON parse error after {len(all_posts)} posts"
+                    )
+                if state is not None:
+                    state["done"] = True
                 return all_posts if all_posts else None
 
             posts = data.get("posts") or []
             if not posts:
+                exhausted = True
                 break
 
             _enrich_reader_posts(data)
@@ -496,17 +647,19 @@ class SubstackSavedPostsClient:
                     seen_urls.add(clean)
                     all_posts.append(post)
 
-            # Stop when the server says there is no more, we made no progress, or the
-            # cursor did not advance (guards against an inclusive-boundary infinite loop).
             if (
                 not data.get("more")
                 or not page_min_saved
                 or len(all_posts) == before_len
+                or page_min_saved == cursor
             ):
-                break
-            if page_min_saved == cursor:
+                exhausted = True
                 break
             cursor = page_min_saved
+
+        if state is not None:
+            state["cursor"] = cursor
+            state["done"] = exhausted or len(all_posts) >= max_posts
 
         return all_posts
 
@@ -514,30 +667,41 @@ class SubstackSavedPostsClient:
         self,
         api_context: Any,
         max_posts: int = 2000,
-        max_retries: int = 5,
+        max_retries: int = DEFAULT_MAX_RETRIES,
         sleep_func=time.sleep,
+        page_delay: float = DEFAULT_PAGE_DELAY,
+        target_count: int | None = None,
+        state: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]] | None:
-        """Fetch the full saved-posts list via Substack's unified reader/saved
-        endpoint (``GET /api/v1/reader/saved?filter=posts``) — the same endpoint
-        notes uses with ``filter=notes``.
-
-        Structurally a sibling of ``_fetch_all_saved_notes_via_api``, not a
-        generalization of the legacy ``_fetch_all_saved_via_reader_api``: pagination
-        here is driven by an opaque server-issued ``nextCursor`` rather than an
-        ``after=<ISO saved_at>`` cursor, and there is no controllable page size.
-        Each returned item is the raw ``{"post": {...}, "publication": {...}}``
-        shape ``parse_remote_post`` already resolves via ``raw_data.get("post")``.
-        Returns ``None`` if the endpoint is unavailable on the first page so the
-        caller can fall back to another source.
+        """Fetch saved posts via Substack's unified reader/saved endpoint
+        (``GET /api/v1/reader/saved?filter=posts``) using opaque ``nextCursor``
+        pagination. Supports lazy resumption when ``target_count`` and ``state``
+        are supplied.
         """
         from urllib.parse import quote
 
-        self._unified_api_truncated = False
-        all_posts: list[dict[str, Any]] = []
-        seen_urls: set[str] = set()
-        cursor: str | None = None
+        if state is None:
+            self._unified_api_truncated = False
+            self._last_truncation_reason = None
+            all_posts: list[dict[str, Any]] = []
+            seen_urls: set[str] = set()
+            cursor: str | None = None
+        else:
+            all_posts = state["items"]
+            seen_urls = state["seen"]
+            cursor = state["cursor"]
 
-        while len(all_posts) < max_posts:
+        stop_at = (
+            min(max_posts, target_count) if target_count is not None else max_posts
+        )
+        pages_fetched = 1 if all_posts else 0
+        exhausted = False
+
+        while len(all_posts) < stop_at:
+            if pages_fetched > 0 and page_delay > 0:
+                sleep_func(page_delay)
+            pages_fetched += 1
+
             url = "https://substack.com/api/v1/reader/saved?filter=posts"
             if cursor:
                 url += f"&cursor={quote(cursor)}"
@@ -550,12 +714,13 @@ class SubstackSavedPostsClient:
                     "Substack session has expired or is invalid. Please run 'substack-saved-mcp login'."
                 )
             if not res.ok:
-                # Unavailable on the first page → signal fallback; mid-stream →
-                # keep what we have, but flag it as truncated (see
-                # is_posts_fetch_truncated()) so a --force sync never mistakes
-                # "couldn't fetch the rest" for "the rest was unsaved".
                 if all_posts:
                     self._unified_api_truncated = True
+                    self._last_truncation_reason = (
+                        f"HTTP {res.status} after {len(all_posts)} posts"
+                    )
+                if state is not None:
+                    state["done"] = True
                 return all_posts if all_posts else None
 
             try:
@@ -564,10 +729,16 @@ class SubstackSavedPostsClient:
                 logger.warning(f"JSON parsing error from unified saved-posts API: {e}.")
                 if all_posts:
                     self._unified_api_truncated = True
+                    self._last_truncation_reason = (
+                        f"JSON parse error after {len(all_posts)} posts"
+                    )
+                if state is not None:
+                    state["done"] = True
                 return all_posts if all_posts else None
 
             items = data.get("items") or []
             if not items:
+                exhausted = True
                 break
 
             before_len = len(all_posts)
@@ -583,8 +754,13 @@ class SubstackSavedPostsClient:
 
             next_cursor = data.get("nextCursor")
             if not next_cursor or len(all_posts) == before_len or next_cursor == cursor:
+                exhausted = True
                 break
             cursor = next_cursor
+
+        if state is not None:
+            state["cursor"] = cursor
+            state["done"] = exhausted or len(all_posts) >= max_posts
 
         return all_posts
 
@@ -642,27 +818,45 @@ class SubstackSavedPostsClient:
         self, limit: int = 50, offset: int = 0, playwright_instance: Any = None
     ) -> list[dict[str, Any]]:
         self._ensure_authenticated()
+        needed = offset + limit
 
-        if self._history_api_cache is not None:
-            return self._history_api_cache[offset : offset + limit]
+        if self._history_api_cache is not None and (
+            self._history_cursor_state is None
+            or self._history_cursor_state["done"]
+            or len(self._history_api_cache) >= needed
+        ):
+            return self._history_api_cache[offset:needed]
 
         def _do_fetch(p):
-            if self._history_api_cache is None and not self._history_api_failed:
+            if not self._history_api_failed and (
+                self._history_api_cache is None
+                or (
+                    self._history_cursor_state is not None
+                    and not self._history_cursor_state["done"]
+                )
+            ):
+                if self._history_cursor_state is None:
+                    self._history_cursor_state = {
+                        "items": [],
+                        "seen": set(),
+                        "cursor": None,
+                        "done": False,
+                    }
                 api_context = p.request.new_context(storage_state=str(self.state_path))
                 try:
                     self._history_api_cache = self._fetch_all_history_via_reader_api(
-                        api_context
+                        api_context,
+                        target_count=needed,
+                        state=self._history_cursor_state,
                     )
                 finally:
-                    try:
-                        api_context.dispose()
-                    except Exception:
-                        pass
+                    _dispose_api_context(api_context)
                 if self._history_api_cache is None:
                     self._history_api_failed = True
+                    self._history_cursor_state = None
 
             if self._history_api_cache is not None:
-                return self._history_api_cache[offset : offset + limit]
+                return self._history_api_cache[offset:needed]
 
             # No DOM fallback: history rows are only useful with their seen_at,
             # which DOM cards don't expose.
@@ -678,28 +872,42 @@ class SubstackSavedPostsClient:
         self,
         api_context: Any,
         max_posts: int = 2000,
-        max_retries: int = 5,
+        max_retries: int = DEFAULT_MAX_RETRIES,
         sleep_func=time.sleep,
+        page_delay: float = DEFAULT_PAGE_DELAY,
+        target_count: int | None = None,
+        state: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]] | None:
         """Fetch the reading history (inbox History tab) via
         ``GET /api/v1/reader/posts?inboxType=seen``.
 
-        Same payload shape as the legacy saved list (``posts``/``publications``/
-        ``more``), but paginated by resubmitting the server's opaque ``cursor``
-        rather than an ``after=`` timestamp. Each post's view time is at
-        ``post.inboxItem.seen_at``; items are not strictly ordered by it.
-        Returns ``None`` if the first page fails; a partial list (with
-        ``_history_api_truncated`` set) if a later page fails.
+        Supports lazy resumption when ``target_count`` and ``state`` are supplied.
         """
         from urllib.parse import quote
 
-        self._history_api_truncated = False
-        self._history_api_capped = False
-        all_posts: list[dict[str, Any]] = []
-        seen_urls: set[str] = set()
-        cursor: str | None = None
+        if state is None:
+            self._history_api_truncated = False
+            self._history_api_capped = False
+            self._last_truncation_reason = None
+            all_posts: list[dict[str, Any]] = []
+            seen_urls: set[str] = set()
+            cursor: str | None = None
+        else:
+            all_posts = state["items"]
+            seen_urls = state["seen"]
+            cursor = state["cursor"]
 
-        while len(all_posts) < max_posts:
+        stop_at = (
+            min(max_posts, target_count) if target_count is not None else max_posts
+        )
+        pages_fetched = 1 if all_posts else 0
+        exhausted = False
+
+        while len(all_posts) < stop_at:
+            if pages_fetched > 0 and page_delay > 0:
+                sleep_func(page_delay)
+            pages_fetched += 1
+
             url = "https://substack.com/api/v1/reader/posts?inboxType=seen&limit=20"
             if cursor:
                 url += f"&cursor={quote(cursor)}"
@@ -714,6 +922,11 @@ class SubstackSavedPostsClient:
             if not res.ok:
                 if all_posts:
                     self._history_api_truncated = True
+                    self._last_truncation_reason = (
+                        f"HTTP {res.status} after {len(all_posts)} viewed posts"
+                    )
+                if state is not None:
+                    state["done"] = True
                 return all_posts if all_posts else None
 
             try:
@@ -722,10 +935,16 @@ class SubstackSavedPostsClient:
                 logger.warning(f"JSON parsing error from reading-history API: {e}.")
                 if all_posts:
                     self._history_api_truncated = True
+                    self._last_truncation_reason = (
+                        f"JSON parse error after {len(all_posts)} viewed posts"
+                    )
+                if state is not None:
+                    state["done"] = True
                 return all_posts if all_posts else None
 
             posts = data.get("posts") or []
             if not posts:
+                exhausted = True
                 break
 
             _enrich_reader_posts(data)
@@ -743,13 +962,19 @@ class SubstackSavedPostsClient:
                 or next_cursor == cursor
                 or len(all_posts) == before_len
             ):
+                exhausted = True
                 break
             cursor = next_cursor
         else:
-            # Loop ended on the max_posts cap while Substack still had pages:
-            # older history wasn't fetched, so report it rather than stay silent.
-            self._history_api_truncated = True
-            self._history_api_capped = True
+            # Only flag capped when we actually reached max_posts with more pages left,
+            # not when pausing early at a lazy target_count.
+            if len(all_posts) >= max_posts:
+                self._history_api_truncated = True
+                self._history_api_capped = True
+
+        if state is not None:
+            state["cursor"] = cursor
+            state["done"] = exhausted or len(all_posts) >= max_posts
 
         return all_posts
 
@@ -765,28 +990,46 @@ class SubstackSavedPostsClient:
         self, limit: int = 50, offset: int = 0, playwright_instance: Any = None
     ) -> list[dict[str, Any]]:
         self._ensure_authenticated()
+        needed = offset + limit
 
         # Same as posts: don't start Playwright just to slice a cached list.
-        if self._notes_api_cache is not None:
-            return self._notes_api_cache[offset : offset + limit]
+        if self._notes_api_cache is not None and (
+            self._notes_cursor_state is None
+            or self._notes_cursor_state["done"]
+            or len(self._notes_api_cache) >= needed
+        ):
+            return self._notes_api_cache[offset:needed]
 
         def _do_fetch(p):
-            if self._notes_api_cache is None and not self._notes_api_failed:
+            if not self._notes_api_failed and (
+                self._notes_api_cache is None
+                or (
+                    self._notes_cursor_state is not None
+                    and not self._notes_cursor_state["done"]
+                )
+            ):
+                if self._notes_cursor_state is None:
+                    self._notes_cursor_state = {
+                        "items": [],
+                        "seen": set(),
+                        "cursor": None,
+                        "done": False,
+                    }
                 api_context = p.request.new_context(storage_state=str(self.state_path))
                 try:
                     self._notes_api_cache = self._fetch_all_saved_notes_via_api(
-                        api_context
+                        api_context,
+                        target_count=needed,
+                        state=self._notes_cursor_state,
                     )
                 finally:
-                    try:
-                        api_context.dispose()
-                    except Exception:
-                        pass
+                    _dispose_api_context(api_context)
                 if self._notes_api_cache is None:
                     self._notes_api_failed = True
+                    self._notes_cursor_state = None
 
             if self._notes_api_cache is not None:
-                return self._notes_api_cache[offset : offset + limit]
+                return self._notes_api_cache[offset:needed]
 
             # Unlike posts, notes have no DOM fallback: the notes card markup is
             # entirely uncaptured, and (since the note id is its identity) a DOM
@@ -804,29 +1047,40 @@ class SubstackSavedPostsClient:
         self,
         api_context: Any,
         max_notes: int = 2000,
-        max_retries: int = 5,
+        max_retries: int = DEFAULT_MAX_RETRIES,
         sleep_func=time.sleep,
+        page_delay: float = DEFAULT_PAGE_DELAY,
+        target_count: int | None = None,
+        state: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]] | None:
-        """Fetch the full saved-notes list via Substack's unified reader/saved endpoint.
-
-        Confirmed live: ``GET /api/v1/reader/saved?filter=notes`` returns
-        ``{"items": [...], "nextCursor": <opaque server-issued token> | null}``.
-        Unlike the posts reader API there is no controllable page size and no
-        explicit bookmark timestamp per item — pagination is driven purely by
-        re-submitting the server's own ``nextCursor`` value (an opaque base64
-        JSON blob), not by an ``after=<ISO timestamp>`` cursor as posts uses,
-        so this is a standalone paginator rather than a shared abstraction with
-        ``_fetch_all_saved_via_reader_api``. Returns ``None`` if the endpoint is
-        unavailable on the first page so the caller can raise a clear error.
+        """Fetch saved notes via Substack's unified reader/saved endpoint
+        (``GET /api/v1/reader/saved?filter=notes``). Supports lazy resumption
+        when ``target_count`` and ``state`` are supplied.
         """
         from urllib.parse import quote
 
-        self._notes_api_truncated = False
-        all_notes: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        cursor: str | None = None
+        if state is None:
+            self._notes_api_truncated = False
+            self._last_truncation_reason = None
+            all_notes: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            cursor: str | None = None
+        else:
+            all_notes = state["items"]
+            seen_ids = state["seen"]
+            cursor = state["cursor"]
 
-        while len(all_notes) < max_notes:
+        stop_at = (
+            min(max_notes, target_count) if target_count is not None else max_notes
+        )
+        pages_fetched = 1 if all_notes else 0
+        exhausted = False
+
+        while len(all_notes) < stop_at:
+            if pages_fetched > 0 and page_delay > 0:
+                sleep_func(page_delay)
+            pages_fetched += 1
+
             url = "https://substack.com/api/v1/reader/saved?filter=notes"
             if cursor:
                 url += f"&cursor={quote(cursor)}"
@@ -839,13 +1093,13 @@ class SubstackSavedPostsClient:
                     "Substack session has expired or is invalid. Please run 'substack-saved-mcp login'."
                 )
             if not res.ok:
-                # Unavailable on the first page → signal fallback (raise, per
-                # the no-DOM-fallback rule); mid-stream → keep what we have,
-                # but flag it as truncated (see is_notes_fetch_truncated()) so
-                # a --force sync never mistakes "couldn't fetch the rest" for
-                # "the rest was unsaved".
                 if all_notes:
                     self._notes_api_truncated = True
+                    self._last_truncation_reason = (
+                        f"HTTP {res.status} after {len(all_notes)} notes"
+                    )
+                if state is not None:
+                    state["done"] = True
                 return all_notes if all_notes else None
 
             try:
@@ -854,10 +1108,16 @@ class SubstackSavedPostsClient:
                 logger.warning(f"JSON parsing error from saved-notes API: {e}.")
                 if all_notes:
                     self._notes_api_truncated = True
+                    self._last_truncation_reason = (
+                        f"JSON parse error after {len(all_notes)} notes"
+                    )
+                if state is not None:
+                    state["done"] = True
                 return all_notes if all_notes else None
 
             items = data.get("items") or []
             if not items:
+                exhausted = True
                 break
 
             before_len = len(all_notes)
@@ -870,8 +1130,13 @@ class SubstackSavedPostsClient:
 
             next_cursor = data.get("nextCursor")
             if not next_cursor or len(all_notes) == before_len or next_cursor == cursor:
+                exhausted = True
                 break
             cursor = next_cursor
+
+        if state is not None:
+            state["cursor"] = cursor
+            state["done"] = exhausted or len(all_notes) >= max_notes
 
         return all_notes
 
@@ -1051,17 +1316,158 @@ class SubstackSavedPostsClient:
             return "confirmed"
         return "unconfirmed"
 
+    def _fetch_post_via_api(
+        self,
+        api_context: Any,
+        url: str,
+        post_id: str | int | None = None,
+        prefer_substack_auth: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """Fetch a single post's JSON metadata/body via Substack's direct JSON API.
+
+        Tries ``GET https://substack.com/api/v1/posts/by-id/{id}`` when an ID is
+        known (passed in or embedded in ``/home/post/p-<id>`` / ``/inbox/post/<id>``),
+        else ``GET https://{host}/api/v1/posts/{slug}``. When ``prefer_substack_auth``
+        is True and a slug lookup returns a non-``everyone`` post with an ``id``,
+        follows up with ``by-id`` on ``substack.com`` so ``storage_state.json``'s
+        ``substack.com`` cookies unlock full subscriber content on custom domains.
+        Returns ``None`` on unavailable/non-JSON responses or test doubles without
+        ``.get()`` so callers can fall back to Chromium.
+        """
+        if not hasattr(api_context, "get"):
+            return None
+
+        def _get_json(endpoint: str) -> dict[str, Any] | None:
+            res = self._reader_api_get(api_context, endpoint)
+            if res.status in (401, 403) or "sign-in" in getattr(res, "url", ""):
+                raise AuthRequiredError(
+                    "Substack session has expired or is invalid. Please run 'substack-saved-mcp login'."
+                )
+            if not getattr(res, "ok", False):
+                return None
+            try:
+                data = res.json()
+            except Exception:
+                return None
+            return data if isinstance(data, dict) else None
+
+        try:
+            resolved_id = str(post_id) if post_id is not None else _extract_post_id(url)
+            if resolved_id:
+                data = _get_json(
+                    f"https://substack.com/api/v1/posts/by-id/{resolved_id}"
+                )
+                if not data:
+                    return None
+                post_obj = data.get("post") or data
+                pub_obj = data.get("publication") or post_obj.get("publication") or {}
+                if post_obj.get("id") or post_obj.get("body_html"):
+                    return post_obj, pub_obj
+                return None
+
+            slug_info = _extract_post_slug(url)
+            if not slug_info:
+                return None
+            host, slug = slug_info
+            data = _get_json(f"https://{host}/api/v1/posts/{slug}")
+            if not data:
+                return None
+            post_obj = data.get("post") or data
+            pub_obj = data.get("publication") or post_obj.get("publication") or {}
+
+            if (
+                prefer_substack_auth
+                and post_obj.get("id") is not None
+                and post_obj.get("audience") not in (None, "everyone")
+            ):
+                by_id = _get_json(
+                    f"https://substack.com/api/v1/posts/by-id/{post_obj['id']}"
+                )
+                if by_id and isinstance(by_id.get("post"), dict):
+                    post_obj = by_id["post"]
+                    pub_obj = by_id.get("publication") or pub_obj
+                else:
+                    return None
+
+            if post_obj.get("id") or post_obj.get("body_html"):
+                return post_obj, pub_obj
+            return None
+        except AuthRequiredError:
+            raise
+        except Exception:
+            return None
+
+    @staticmethod
+    def _build_saved_post_from_payload(
+        post_obj: dict[str, Any],
+        pub_obj: dict[str, Any],
+        fallback_url: str,
+        fallback_title: str = "Substack Post",
+    ) -> SavedPost:
+        """Assemble a SavedPost from API/preloads post+publication dicts without caching body_html."""
+        post_id = post_obj.get("id")
+        resolved_url = canonicalize_url(
+            post_obj.get("canonical_url") or post_obj.get("url") or fallback_url
+        )
+        parsed = urlparse(resolved_url)
+        pub_name = pub_obj.get("name") or parsed.netloc.split(".")[0].capitalize()
+        pub_url = pub_obj.get("base_url")
+        if not pub_url:
+            custom_domain = pub_obj.get("custom_domain")
+            if custom_domain:
+                pub_url = (
+                    custom_domain
+                    if custom_domain.startswith(("http://", "https://"))
+                    else f"https://{custom_domain}"
+                )
+            elif pub_obj.get("subdomain"):
+                pub_url = f"https://{pub_obj['subdomain']}.substack.com"
+            else:
+                pub_url = f"{parsed.scheme}://{parsed.netloc}"
+
+        bylines = post_obj.get("publishedBylines") or []
+        byline_author = (
+            bylines[0].get("name") if bylines and isinstance(bylines[0], dict) else None
+        )
+        author_name = (
+            post_obj.get("author")
+            or post_obj.get("author_name")
+            or byline_author
+            or pub_obj.get("author_name")
+        )
+        raw_wc = post_obj.get("wordcount") or post_obj.get("word_count")
+        word_count = int(raw_wc) if isinstance(raw_wc, int) and raw_wc > 0 else None
+        reading_time = -(-word_count // 200) if word_count else None
+        audience = post_obj.get("audience")
+
+        return SavedPost(
+            substack_post_id=str(post_id) if post_id is not None else None,
+            url=resolved_url,
+            title=post_obj.get("title") or fallback_title,
+            publication_name=pub_name,
+            publication_url=pub_url,
+            author_name=author_name,
+            excerpt=post_obj.get("description") or post_obj.get("subtitle"),
+            published_at=post_obj.get("post_date"),
+            image_url=post_obj.get("cover_image") or post_obj.get("image_url"),
+            audience=audience,
+            is_paywalled=1 if audience == "only_paid" else 0,
+            word_count=word_count,
+            reading_time_minutes=reading_time,
+            is_saved=1,
+        )
+
     def save_post(self, url: str) -> tuple[SavedPost, str]:
         """Bookmark a post on Substack remotely and return (extracted metadata, confirmation status).
 
-        Extracts the post's numeric ID and rich metadata from ``window._preloads``
-        (server-rendered into every post page) and, when found, calls the real
-        endpoint captured via `inspect-network` (``POST
-        https://substack.com/api/v1/posts/saved`` with body ``{"post_id": ...}``)
-        directly. Falls back to the best-effort DOM click (see
-        ``_click_bookmark_toggle``) if the ID can't be extracted or that call
-        doesn't confirm; confirmation is "confirmed", "unconfirmed", "not_found",
-        or "click_failed".
+        Tries Substack's direct JSON API first (``GET /api/v1/posts/by-id/{id}``
+        or ``GET https://{host}/api/v1/posts/{slug}`` followed by
+        ``POST https://substack.com/api/v1/posts/saved``) without launching
+        Chromium. Falls back to headless Chromium navigation (reading
+        ``window._preloads`` / ``script#preloads-json``, then direct API POST
+        or ``_click_bookmark_toggle``) if the browserless path can't resolve or
+        confirm; confirmation is "confirmed", "unconfirmed", "not_found", or
+        "click_failed".
         """
         return _run_playwright_sync(self._save_post_impl, url=url)
 
@@ -1073,6 +1479,32 @@ class SubstackSavedPostsClient:
         _require_https(clean_url)
 
         def _do_save(p):
+            api_context = None
+            try:
+                api_context = p.request.new_context(storage_state=str(self.state_path))
+                fetched = self._fetch_post_via_api(api_context, clean_url)
+                if fetched:
+                    post_obj, pub_obj = fetched
+                    post_id = post_obj.get("id")
+                    if post_id is not None:
+                        api_response = api_context.post(
+                            "https://substack.com/api/v1/posts/saved",
+                            data={"post_id": post_id},
+                        )
+                        if getattr(api_response, "ok", False):
+                            return (
+                                self._build_saved_post_from_payload(
+                                    post_obj, pub_obj, fallback_url=clean_url
+                                ),
+                                "confirmed",
+                            )
+            except AuthRequiredError:
+                raise
+            except Exception:
+                pass
+            finally:
+                _dispose_api_context(api_context)
+
             browser = p.chromium.launch(headless=True)
             context = browser.new_context(storage_state=str(self.state_path))
             page = context.new_page()
@@ -1085,43 +1517,30 @@ class SubstackSavedPostsClient:
                     "Session expired during save. Please run 'substack-saved-mcp login'."
                 )
 
-            preloads = None
-            try:
-                preloads = page.evaluate("() => window._preloads")
-            except Exception:
-                pass
-
-            post_obj = (preloads or {}).get("post") or {}
-            pub_obj = (preloads or {}).get("pub") or {}
+            preloads = _extract_page_preloads(page)
+            post_obj, pub_obj = _unpack_preloads(preloads)
             post_id = post_obj.get("id")
-
-            parsed = urlparse(clean_url)
-            title = (
-                post_obj.get("title")
-                or page.title().split("|")[0].strip()
-                or "Substack Post"
-            )
-            pub_name = pub_obj.get("name") or parsed.netloc.split(".")[0].capitalize()
-            excerpt = post_obj.get("description") or post_obj.get("subtitle")
-            published_at = post_obj.get("post_date")
-            audience = post_obj.get("audience")
+            fallback_title = page.title().split("|")[0].strip() or "Substack Post"
 
             # Direct API call, keyed by the real numeric post_id, first. The DOM
             # click is only a fallback: it toggles, so clicking an already-saved
             # post's button would unsave it.
             api_confirmed = False
             if post_id is not None:
+                save_api_context = None
                 try:
-                    api_context = p.request.new_context(
+                    save_api_context = p.request.new_context(
                         storage_state=str(self.state_path)
                     )
-                    api_response = api_context.post(
+                    api_response = save_api_context.post(
                         "https://substack.com/api/v1/posts/saved",
                         data={"post_id": post_id},
                     )
                     api_confirmed = bool(getattr(api_response, "ok", False))
                 except Exception:
                     pass
+                finally:
+                    _dispose_api_context(save_api_context)
 
             confirmation = (
                 "confirmed" if api_confirmed else self._click_bookmark_toggle(page)
@@ -1131,43 +1550,67 @@ class SubstackSavedPostsClient:
             context.storage_state(path=str(self.state_path))
             browser.close()
 
-            saved_post = SavedPost(
-                substack_post_id=str(post_id) if post_id is not None else None,
-                url=clean_url,
-                title=title,
-                publication_name=pub_name,
-                publication_url=f"{parsed.scheme}://{parsed.netloc}",
-                excerpt=excerpt,
-                published_at=published_at,
-                audience=audience,
-                is_paywalled=1 if audience == "only_paid" else 0,
-                is_saved=1,
+            saved_post = self._build_saved_post_from_payload(
+                post_obj,
+                pub_obj,
+                fallback_url=clean_url,
+                fallback_title=fallback_title,
             )
             return saved_post, confirmation
 
         return _with_playwright(playwright_instance, _do_save)
 
-    def fetch_post_content(self, url: str) -> dict[str, Any]:
-        """Fetch a post's full body HTML by visiting its page.
+    def fetch_post_content(
+        self, url: str, post_id: str | int | None = None
+    ) -> dict[str, Any]:
+        """Fetch a post's full body HTML, preferring Substack's direct JSON API.
 
-        Reads ``window._preloads.post.body_html`` (the same server-rendered
-        blob already relied on by ``save_post`` for title/audience/description),
-        which is Substack's field name for full post content — ``parse_remote_post``
-        already expects a ``body_html`` key from the API for this reason. Returns a
-        dict with ``body_html`` (``None`` if not found on the page, e.g. the embed
-        format changed or the post is paywalled beyond this account's access) plus
-        the post's ``title`` and ``audience`` as read from the same blob.
+        Tries ``GET https://substack.com/api/v1/posts/by-id/{post_id}`` (or
+        ``GET https://{host}/api/v1/posts/{slug}``, upgrading non-``everyone``
+        posts via ``by-id`` on ``substack.com``) via Playwright's API request
+        context so custom-domain paid posts authenticate with ``substack.com``
+        cookies and no browser needs to launch. Falls back to headless Chromium
+        navigation reading ``window._preloads`` or ``<script id="preloads-json">``
+        if the API path yields no ``body_html``.
         """
-        return _run_playwright_sync(self._fetch_post_content_impl, url=url)
+        return _run_playwright_sync(
+            self._fetch_post_content_impl, url=url, post_id=post_id
+        )
 
     def _fetch_post_content_impl(
-        self, url: str, playwright_instance: Any = None
+        self,
+        url: str,
+        post_id: str | int | None = None,
+        playwright_instance: Any = None,
     ) -> dict[str, Any]:
         self._ensure_authenticated()
         clean_url = canonicalize_url(url)
         _require_https(clean_url)
 
         def _do_fetch(p):
+            api_context = None
+            try:
+                api_context = p.request.new_context(storage_state=str(self.state_path))
+                fetched = self._fetch_post_via_api(
+                    api_context,
+                    clean_url,
+                    post_id=post_id,
+                    prefer_substack_auth=True,
+                )
+                if fetched and fetched[0].get("body_html"):
+                    post_obj = fetched[0]
+                    return {
+                        "body_html": post_obj.get("body_html"),
+                        "title": post_obj.get("title"),
+                        "audience": post_obj.get("audience"),
+                    }
+            except AuthRequiredError:
+                raise
+            except Exception:
+                pass
+            finally:
+                _dispose_api_context(api_context)
+
             browser = p.chromium.launch(headless=True)
             context = browser.new_context(storage_state=str(self.state_path))
             page = context.new_page()
@@ -1180,15 +1623,10 @@ class SubstackSavedPostsClient:
                     "Session expired while fetching content. Please run 'substack-saved-mcp login'."
                 )
 
-            preloads = None
-            try:
-                preloads = page.evaluate("() => window._preloads")
-            except Exception:
-                pass
-
+            preloads = _extract_page_preloads(page)
             browser.close()
 
-            post_obj = (preloads or {}).get("post") or {}
+            post_obj, _ = _unpack_preloads(preloads)
             return {
                 "body_html": post_obj.get("body_html"),
                 "title": post_obj.get("title"),
@@ -1220,6 +1658,7 @@ class SubstackSavedPostsClient:
 
         def _do_unsave(p):
             if post_id is not None:
+                api_context = None
                 try:
                     api_context = p.request.new_context(
                         storage_state=str(self.state_path)
@@ -1232,6 +1671,8 @@ class SubstackSavedPostsClient:
                         return "confirmed"
                 except Exception:
                     pass
+                finally:
+                    _dispose_api_context(api_context)
                 # Falls through to the DOM click below if the direct API call didn't confirm.
 
             browser = p.chromium.launch(headless=True)
@@ -1279,24 +1720,28 @@ class SubstackSavedPostsClient:
 
         def _do_save(p):
             api_context = p.request.new_context(storage_state=str(self.state_path))
-            response = api_context.post(
-                f"https://substack.com/api/v1/note/c-{note_id}/save"
-            )
-            confirmation = (
-                "confirmed" if getattr(response, "ok", False) else "unconfirmed"
-            )
-
-            comment: dict[str, Any] = {}
             try:
-                content_res = api_context.get(
-                    f"https://substack.com/api/v1/reader/comment/{note_id}"
+                response = api_context.post(
+                    f"https://substack.com/api/v1/note/c-{note_id}/save"
                 )
-                if getattr(content_res, "ok", False):
-                    comment = (content_res.json().get("item") or {}).get(
-                        "comment"
-                    ) or {}
-            except Exception:
-                pass
+                confirmation = (
+                    "confirmed" if getattr(response, "ok", False) else "unconfirmed"
+                )
+
+                comment: dict[str, Any] = {}
+                try:
+                    content_res = self._reader_api_get(
+                        api_context,
+                        f"https://substack.com/api/v1/reader/comment/{note_id}",
+                    )
+                    if getattr(content_res, "ok", False):
+                        comment = (content_res.json().get("item") or {}).get(
+                            "comment"
+                        ) or {}
+                except Exception:
+                    pass
+            finally:
+                _dispose_api_context(api_context)
 
             body_json = comment.get("body_json")
             body_text, body_format = note_body_to_text(
@@ -1343,6 +1788,7 @@ class SubstackSavedPostsClient:
             return "not_found"
 
         def _do_unsave(p):
+            api_context = None
             try:
                 api_context = p.request.new_context(storage_state=str(self.state_path))
                 response = api_context.delete(
@@ -1352,6 +1798,8 @@ class SubstackSavedPostsClient:
                     return "confirmed"
             except Exception:
                 pass
+            finally:
+                _dispose_api_context(api_context)
             return "unconfirmed"
 
         return _with_playwright(playwright_instance, _do_unsave)
@@ -1378,23 +1826,28 @@ class SubstackSavedPostsClient:
 
         def _do_fetch(p):
             api_context = p.request.new_context(storage_state=str(self.state_path))
-            response = api_context.get(
-                f"https://substack.com/api/v1/reader/comment/{note_id}"
-            )
-            if response.status in (401, 403) or "sign-in" in response.url:
-                raise AuthRequiredError(
-                    "Substack session has expired or is invalid. Please run 'substack-saved-mcp login'."
+            try:
+                response = self._reader_api_get(
+                    api_context,
+                    f"https://substack.com/api/v1/reader/comment/{note_id}",
                 )
-            if not getattr(response, "ok", False):
-                return {
-                    "body_raw": None,
-                    "body_format": None,
-                    "body_text": None,
-                    "author_name": None,
-                    "posted_at": None,
-                }
+                if response.status in (401, 403) or "sign-in" in response.url:
+                    raise AuthRequiredError(
+                        "Substack session has expired or is invalid. Please run 'substack-saved-mcp login'."
+                    )
+                if not getattr(response, "ok", False):
+                    return {
+                        "body_raw": None,
+                        "body_format": None,
+                        "body_text": None,
+                        "author_name": None,
+                        "posted_at": None,
+                    }
 
-            comment = (response.json().get("item") or {}).get("comment") or {}
+                comment = (response.json().get("item") or {}).get("comment") or {}
+            finally:
+                _dispose_api_context(api_context)
+
             body_json = comment.get("body_json")
             body_text, body_format = note_body_to_text(
                 body_json or comment.get("body") or ""

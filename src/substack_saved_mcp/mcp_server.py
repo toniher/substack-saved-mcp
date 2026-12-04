@@ -213,14 +213,15 @@ def get_post_content(url_or_id: str, force_refetch: bool = False) -> dict[str, A
     """Fetch a saved post's full content, cleaned and formatted for LLM consumption.
 
     Returns the cached content_text if a previous fetch already stored it, unless
-    force_refetch is set. Otherwise fetches the post's page directly, extracts its
-    body_html from Substack's server-rendered window._preloads blob, converts it
-    to plain text (headings, list items, and links kept readable), and caches the
-    result. Requires an active authenticated Substack session. If the content
-    can't be located on the page (e.g. Substack changed how it embeds it, or the
-    post is paywalled beyond this account's access), returns success=False with a
-    message suggesting the caller run 'substack-saved-mcp inspect-network' while
-    opening the post so the real content source can be captured.
+    force_refetch is set. Otherwise fetches the post via Substack's direct JSON
+    API (GET /api/v1/posts/by-id/{id} or /api/v1/posts/{slug}, falling back to
+    headless page load reading window._preloads / script#preloads-json), converts
+    body_html to plain text (headings, list items, and links kept readable), and
+    caches the result. Requires an active authenticated Substack session. If the
+    content can't be retrieved (e.g. Substack changed its format, or the post is
+    paywalled beyond this account's access), returns success=False with a message
+    suggesting the caller run 'substack-saved-mcp inspect-network' while opening
+    the post so the real content source can be captured.
     """
     post = get_post(url_or_id)
     if not post:
