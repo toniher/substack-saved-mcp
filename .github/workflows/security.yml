@@ -16,7 +16,8 @@ permissions:
 jobs:
   bandit:
     name: Python security (Bandit)
-    runs-on: ubuntu-latest
+    # bandit-action hardcodes Python 3.8, absent from newer ubuntu-latest images
+    runs-on: ubuntu-24.04
 
     permissions:
       security-events: write # upload SARIF results
@@ -49,4 +50,4 @@ jobs:
         run: uv export --locked --no-emit-project --no-hashes -o requirements-audit.txt
 
       - name: Audit locked dependencies
-        run: uvx pip-audit --strict --disable-pip -r requirements-audit.txt
+        run: uvx pip-audit --strict --no-deps --disable-pip -r requirements-audit.txt
