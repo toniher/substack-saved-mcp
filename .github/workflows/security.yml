@@ -1,0 +1,52 @@
+name: Security scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Every Wednesday at 7h UTC
+    - cron: "0 7 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bandit:
+    name: Python security (Bandit)
+    runs-on: ubuntu-latest
+
+    permissions:
+      security-events: write # upload SARIF results
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Run Bandit and upload results to GitHub Security tab
+        uses: PyCQA/bandit-action@8a1b30610f61f3f792fe7556e888c9d7dffa52de # v1
+        with:
+          targets: src
+          exclude: ".git,.venv,tests,dist,__pycache__"
+
+  dependencies:
+    name: Dependency vulnerabilities (pip-audit)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Export locked requirements
+        run: uv export --locked --no-emit-project --no-hashes -o requirements-audit.txt
+
+      - name: Audit locked dependencies
+        run: uvx pip-audit --strict --disable-pip -r requirements-audit.txt
