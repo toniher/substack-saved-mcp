@@ -3,6 +3,8 @@
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from substack_saved_mcp.database import (
     get_note,
     get_post,
@@ -1148,3 +1150,129 @@ def test_sync_notes_force_skips_reconcile_when_fetch_truncated(tmp_path: Path):
     )
     assert still_there.is_saved == 1
     assert still_there.unsaved_at is None
+
+
+def _saved_item(i: int) -> dict[str, Any]:
+    return {
+        "id": i,
+        "canonical_url": f"https://a.substack.com/p/{i}",
+        "title": f"P{i}",
+        "saved_at": f"2026-01-01T00:00:00.{9999 - i:04d}Z",
+    }
+
+
+class _PagedApiContext:
+    """Serves ``total`` items in fixed-size pages for all three saved-list APIs."""
+
+    def __init__(self, total: int, per_page: int = 12):
+        self.total, self.per_page, self.calls = total, per_page, 0
+
+    def get(self, url):
+        start = self.calls * self.per_page
+        self.calls += 1
+        ids = range(start, min(start + self.per_page, self.total))
+        more = start + self.per_page < self.total
+        cursor = f"tok{self.calls}" if more else None
+        if "inboxType=saved" in url:
+            payload = {"posts": [_saved_item(i) for i in ids], "more": more}
+        elif "filter=notes" in url:
+            payload = {
+                "items": [{"comment": {"id": i, "body": "n"}} for i in ids],
+                "nextCursor": cursor,
+            }
+        else:
+            payload = {
+                "items": [{"post": _saved_item(i), "publication": {}} for i in ids],
+                "nextCursor": cursor,
+            }
+        return _RetryResponse(status=200, payload=payload)
+
+    def dispose(self):
+        pass
+
+
+@pytest.mark.parametrize(
+    ("method", "cap_kwarg", "flag"),
+    [
+        ("_fetch_all_saved_via_reader_api", "max_posts", "_api_truncated"),
+        (
+            "_fetch_all_saved_posts_via_unified_api",
+            "max_posts",
+            "_unified_api_truncated",
+        ),
+        ("_fetch_all_saved_notes_via_api", "max_notes", "_notes_api_truncated"),
+    ],
+)
+def test_cap_with_more_pages_is_truncated(tmp_path: Path, method, cap_kwarg, flag):
+    def fetch(total, **kwargs):
+        client = _reader_client(tmp_path)
+        getattr(client, method)(
+            _PagedApiContext(total), page_delay=0, **{cap_kwarg: 24}, **kwargs
+        )
+        return client
+
+    capped = fetch(total=30)
+    assert getattr(capped, flag) is True
+    assert "24" in capped.get_truncation_reason()
+    # Exactly at the cap with nothing left, or merely pausing at a lazy
+    # target_count, is not a truncation.
+    assert getattr(fetch(total=24), flag) is False
+    assert getattr(fetch(total=30, target_count=12), flag) is False
+
+
+def _paged_sync_client(tmp_path: Path, monkeypatch, ctx) -> SubstackSavedPostsClient:
+    monkeypatch.setenv("SUBSTACK_SAVED_POSTS_SOURCE", "unified")
+
+    class Playwright:
+        class request:
+            @staticmethod
+            def new_context(**_kwargs):
+                return ctx
+
+    monkeypatch.setattr(
+        "substack_saved_mcp.substack_client._with_playwright",
+        lambda _instance, fn: fn(Playwright),
+    )
+    client = _reader_client(tmp_path)
+    monkeypatch.setattr(client, "_ensure_authenticated", lambda: None)
+    fetch = client._fetch_all_saved_posts_via_unified_api
+    monkeypatch.setattr(
+        client,
+        "_fetch_all_saved_posts_via_unified_api",
+        lambda api, **kwargs: fetch(api, page_delay=0, **kwargs),
+    )
+    return client
+
+
+def test_force_sync_over_cap_does_not_unsave_the_rest(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "cap.sqlite"
+    init_db(db_path)
+    url = "https://a.substack.com/p/2050"  # saved remotely, beyond the cap
+    upsert_post(SavedPost(url=url, title="Old", publication_name="A"), db_path=db_path)
+
+    ctx = _PagedApiContext(total=2100, per_page=100)
+    client = _paged_sync_client(tmp_path, monkeypatch, ctx)
+    run = sync_saved_posts(force=True, db_path=db_path, client=client)
+
+    assert run.status == "partial"
+    assert "2000-post limit" in run.error_message
+    assert run.reconciled_count == 0
+    assert get_post(url, db_path=db_path).is_saved == 1
+
+
+def test_incremental_sync_requests_only_what_it_needs(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "incremental.sqlite"
+
+    # First run has nothing cached: every post is collected across batches.
+    ctx = _PagedApiContext(total=130)
+    client = _paged_sync_client(tmp_path, monkeypatch, ctx)
+    first = sync_saved_posts(db_path=db_path, client=client)
+    assert (first.status, first.fetched_count) == ("success", 130)
+    assert first.upserted_count == 130
+
+    # Nothing new: one remote request is enough to hit the early stop.
+    ctx = _PagedApiContext(total=130)
+    client = _paged_sync_client(tmp_path, monkeypatch, ctx)
+    second = sync_saved_posts(db_path=db_path, client=client)
+    assert second.status == "success"
+    assert ctx.calls == 1

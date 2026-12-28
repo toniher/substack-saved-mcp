@@ -132,6 +132,8 @@ WORDS_PER_MINUTE = 200
 # Both sync loops stop early on this many consecutive already-synced items,
 # rather than re-walking the caller's entire saved history every incremental run.
 MAX_CONSECUTIVE_MATCHES = 3
+FULL_PAGE_SIZE = 50
+FIRST_INCREMENTAL_PAGE_SIZE = 10
 
 
 def _first_positive_int(source: dict[str, Any], *keys: str) -> int | None:
@@ -343,7 +345,9 @@ def sync_saved_posts(
     # partial list must never be used to infer removals.
     remote_urls: list[str] = []
 
-    page_size = 50
+    # An incremental run usually stops within the first few posts, so start with
+    # a batch one remote page can fill; later batches use the full size.
+    page_size = FULL_PAGE_SIZE if force else FIRST_INCREMENTAL_PAGE_SIZE
     offset = 0
 
     try:
@@ -389,6 +393,7 @@ def sync_saved_posts(
                 break
 
             offset += page_size
+            page_size = FULL_PAGE_SIZE
 
         # A persistent failure mid-pagination (e.g. a 429 surviving every retry)
         # makes a fetcher return whatever it had collected so far rather than
@@ -402,7 +407,7 @@ def sync_saved_posts(
         if force:
             if fetch_truncated:
                 logger.warning(
-                    "Force sync's fetch was truncated by a persistent failure "
+                    "Force sync's fetch was cut short "
                     "mid-pagination; skipping reconciliation this run so posts "
                     "that merely couldn't be fetched aren't soft-deleted as if "
                     "they were unsaved remotely."
@@ -422,8 +427,7 @@ def sync_saved_posts(
         )
         detail = f" ({reason})" if reason else ""
         error_message = (
-            f"Fetch was truncated by a persistent failure mid-pagination{detail} "
-            "(e.g. a 429 that survived every retry); some saved posts may be "
+            f"Fetch was cut short mid-pagination{detail}; some saved posts may be "
             "missing from this sync, and reconciliation was skipped if this "
             "was a --force sync."
             if fetch_truncated
@@ -773,7 +777,7 @@ def sync_saved_notes(
         if force:
             if fetch_truncated:
                 logger.warning(
-                    "Force sync's fetch was truncated by a persistent failure "
+                    "Force sync's fetch was cut short "
                     "mid-pagination; skipping reconciliation this run so notes "
                     "that merely couldn't be fetched aren't soft-deleted as if "
                     "they were unsaved remotely."
@@ -795,8 +799,7 @@ def sync_saved_notes(
         )
         detail = f" ({reason})" if reason else ""
         error_message = (
-            f"Fetch was truncated by a persistent failure mid-pagination{detail} "
-            "(e.g. a 429 that survived every retry); some saved notes may be "
+            f"Fetch was cut short mid-pagination{detail}; some saved notes may be "
             "missing from this sync, and reconciliation was skipped if this "
             "was a --force sync."
             if fetch_truncated

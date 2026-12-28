@@ -1,5 +1,7 @@
 """Integration tests for CLI subcommands using Click CliRunner."""
 
+import subprocess
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -396,3 +398,12 @@ def test_cli_status_includes_notes(setup_cli_db):
     res = runner.invoke(cli, ["status"])
     assert res.exit_code == 0
     assert "Active Saved Notes  : 1" in res.output
+
+
+def test_cli_import_does_not_load_mcp_server():
+    """FastMCP dominates startup time, so only ``serve`` may import it."""
+    code = (
+        "import sys, substack_saved_mcp.cli; "
+        "sys.exit('fastmcp' in sys.modules or 'mcp' in sys.modules)"
+    )
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 0

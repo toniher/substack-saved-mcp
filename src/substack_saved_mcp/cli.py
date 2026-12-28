@@ -42,7 +42,6 @@ from substack_saved_mcp.database import (
 from substack_saved_mcp.database import (
     search_posts as db_search_posts,
 )
-from substack_saved_mcp.mcp_server import run_server
 from substack_saved_mcp.substack_client import (
     STEALTH_CONTEXT_KWARGS,
     STEALTH_LAUNCH_ARGS,
@@ -175,6 +174,9 @@ def sync(
 @cli.command()
 def serve() -> None:
     """Run FastMCP stdio server for desktop clients (Claude Desktop, Goose, etc.)."""
+    # Imported here because FastMCP is slow to load and no other command needs it.
+    from substack_saved_mcp.mcp_server import run_server
+
     init_db()
     run_server()
 

@@ -336,13 +336,13 @@ class SubstackSavedPostsClient:
         self._last_truncation_reason = None
 
     def get_truncation_reason(self) -> str | None:
-        """Human-readable detail of the last mid-pagination failure, if any."""
+        """Human-readable detail of why the last fetch was cut short, if it was."""
         return getattr(self, "_last_truncation_reason", None)
 
     def is_posts_fetch_truncated(self) -> bool:
         """True if the currently cached saved-posts source only got a partial
         list because a persistent failure (e.g. a 429 that survived every
-        retry) cut its pagination short, rather than a clean "no more pages"
+        retry) or the ``max_posts`` cap cut its pagination short, rather than a clean "no more pages"
         termination. A --force sync must not reconcile (soft-delete) against a
         truncated list: a post absent only because it couldn't be fetched would
         look identical to one genuinely unsaved on Substack.
@@ -656,6 +656,14 @@ class SubstackSavedPostsClient:
                 exhausted = True
                 break
             cursor = page_min_saved
+        else:
+            # Stopped at the cap (not a lazy target_count) with pages remaining:
+            # an incomplete list, which must never drive reconciliation.
+            if len(all_posts) >= max_posts:
+                self._api_truncated = True
+                self._last_truncation_reason = (
+                    f"stopped at the {max_posts}-post limit with more remaining"
+                )
 
         if state is not None:
             state["cursor"] = cursor
@@ -757,6 +765,14 @@ class SubstackSavedPostsClient:
                 exhausted = True
                 break
             cursor = next_cursor
+        else:
+            # Stopped at the cap (not a lazy target_count) with pages remaining:
+            # an incomplete list, which must never drive reconciliation.
+            if len(all_posts) >= max_posts:
+                self._unified_api_truncated = True
+                self._last_truncation_reason = (
+                    f"stopped at the {max_posts}-post limit with more remaining"
+                )
 
         if state is not None:
             state["cursor"] = cursor
@@ -1133,6 +1149,14 @@ class SubstackSavedPostsClient:
                 exhausted = True
                 break
             cursor = next_cursor
+        else:
+            # Stopped at the cap (not a lazy target_count) with pages remaining:
+            # an incomplete list, which must never drive reconciliation.
+            if len(all_notes) >= max_notes:
+                self._notes_api_truncated = True
+                self._last_truncation_reason = (
+                    f"stopped at the {max_notes}-note limit with more remaining"
+                )
 
         if state is not None:
             state["cursor"] = cursor
